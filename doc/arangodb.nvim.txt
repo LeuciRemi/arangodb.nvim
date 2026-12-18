@@ -575,6 +575,8 @@ from retained entries.
 A corrupt history or library file is renamed to <path>.corrupt-<timestamp>
 with a warning before a new file replaces it, so the damaged content is never
 silently overwritten.
+A failed read, backup or write stops the update. If the backup name already
+exists, wait a second and retry.
 
 Named queries default to stdpath("data")/arangodb.nvim/aql_library.json and
 also use user-only permissions. They contain query text and bind variables,

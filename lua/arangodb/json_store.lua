@@ -10,22 +10,38 @@ local STALE_LOCK_SECONDS = 10
 local LOCK_RETRY_MS = 10
 local LOCKED_SUFFIX = " is locked by another Neovim instance"
 
-local function read_file(path)
-  local fd = uv and uv.fs_open(path, "r", 384) or nil
-  if not fd then
-    return nil
+local function with_fd(fd, fn)
+  local ok, value = pcall(fn, fd)
+  local closed, close_err = uv.fs_close(fd)
+  if not ok then
+    error(value, 0)
   end
-  local stat = uv.fs_fstat(fd)
-  local content = stat and uv.fs_read(fd, stat.size, 0) or nil
-  uv.fs_close(fd)
-  return content
+  assert(closed, close_err)
+  return value
 end
 
---- Read the stored list, reporting whether the file held undecodable content.
---- A missing or empty file is an empty, healthy store.
+local function read_file(path)
+  local fd, err, code = uv.fs_open(path, "r", 384)
+  if code == "ENOENT" then
+    return ""
+  end
+  assert(fd, err)
+  return with_fd(fd, function(handle)
+    local stat = assert(uv.fs_fstat(handle))
+    local content = assert(uv.fs_read(handle, stat.size, 0))
+    assert(#content == stat.size, "Incomplete AQL store read")
+    return content
+  end)
+end
+
+--- Missing and empty files are healthy. The second result flags unusable data,
+--- and the third distinguishes I/O failures from content that can be backed up.
 function M.read(path)
-  local content = read_file(path)
-  if not content or content == "" then
+  local readable, content = pcall(read_file, path)
+  if not readable then
+    return {}, true, content
+  end
+  if content == "" then
     return {}
   end
   local ok, decoded = pcall(vim.json.decode, content)
@@ -43,31 +59,36 @@ end
 
 local function back_up_corrupt(path, label, title)
   local backup = string.format("%s.corrupt-%d", path, os.time())
-  if uv and uv.fs_rename(path, backup) then
-    vim.notify("Invalid " .. label .. " file backed up to " .. backup, vim.log.levels.WARN, { title = title })
-  else
-    vim.notify("Invalid " .. label .. " file could not be backed up", vim.log.levels.WARN, { title = title })
+  -- Reserve the name exclusively so two corruptions in one second cannot
+  -- replace a previous backup. Abort if the original cannot be preserved.
+  local fd = assert(uv.fs_open(backup, "wx", 384))
+  local ok, err = pcall(function()
+    assert(uv.fs_close(fd))
+    assert(uv.fs_rename(path, backup))
+  end)
+  if not ok then
+    pcall(uv.fs_unlink, backup)
+    error(err, 0)
   end
+  vim.notify("Invalid " .. label .. " file backed up to " .. backup, vim.log.levels.WARN, { title = title })
 end
 
 local function write_entries(path, entries, label)
-  assert(uv, "libuv is required to persist the " .. label)
-  vim.fn.mkdir(vim.fs.dirname(path), "p")
-  local temporary = string.format("%s.tmp.%s", path, tostring(vim.fn.getpid()))
-  local fd = assert(uv.fs_open(temporary, "w", 384), "Unable to open temporary " .. label .. " file")
   local encoded = vim.json.encode(entries)
-  local ok, written, write_err = pcall(uv.fs_write, fd, encoded, 0)
-  uv.fs_close(fd)
-  if not ok or not written then
+  local fd, temporary = uv.fs_mkstemp(path .. ".tmp.XXXXXX")
+  assert(fd, temporary)
+  local ok, err = pcall(function()
+    with_fd(fd, function(handle)
+      local written = assert(uv.fs_write(handle, encoded, 0))
+      assert(written == #encoded, "Incomplete write to " .. label .. " file")
+      assert(uv.fs_fsync(handle))
+    end)
+    assert(uv.fs_rename(temporary, path))
+  end)
+  if not ok then
     pcall(uv.fs_unlink, temporary)
-    error(write_err or written or ("Unable to write " .. label .. " file"), 0)
+    error(err, 0)
   end
-  local renamed, rename_err = uv.fs_rename(temporary, path)
-  if not renamed then
-    pcall(uv.fs_unlink, temporary)
-    error(rename_err or ("Unable to replace " .. label .. " file"), 0)
-  end
-  pcall(uv.fs_chmod, path, 384)
 end
 
 local function is_stale(stat)
@@ -90,8 +111,12 @@ local function acquire(path, timeout, label)
     end
     local stat = uv.fs_stat(lock)
     if stat and is_stale(stat) then
-      -- Crashed instance left its lock behind: reclaim it.
-      pcall(uv.fs_unlink, lock)
+      -- Another writer may already have reclaimed it. Other errors must not
+      -- spin forever on the same stale lock.
+      local removed, err, remove_code = uv.fs_unlink(lock)
+      if not removed and remove_code ~= "ENOENT" then
+        error(err or "Unable to reclaim stale lock", 0)
+      end
     else
       if uv.now() >= deadline then
         error(label .. LOCKED_SUFFIX, 0)
@@ -110,7 +135,10 @@ function M.update(path, fn, opts)
   local title = opts.title or ("ArangoDB " .. label)
   local lock = acquire(path, opts.lock_timeout or DEFAULT_LOCK_TIMEOUT, label)
   local ok, result = pcall(function()
-    local entries, corrupt = M.read(path)
+    local entries, corrupt, read_err = M.read(path)
+    if read_err then
+      error(read_err, 0)
+    end
     if corrupt then
       back_up_corrupt(path, label, title)
     end
