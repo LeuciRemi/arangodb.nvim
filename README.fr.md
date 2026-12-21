@@ -26,7 +26,7 @@ Enregistré avec un conteneur ArangoDB local et des données fictives. [Reprodui
 ## Prérequis
 
 - Neovim `>= 0.10` ; la CI couvre `0.10.4` et la version stable actuelle.
-- [`folke/snacks.nvim`](https://github.com/folke/snacks.nvim) avec son picker activé ; la version `2.31.0` est testée.
+- [`folke/snacks.nvim`](https://github.com/folke/snacks.nvim) avec son picker activé ; la version `2.32.0` est testée.
 - `curl` pour HTTPS, et pour les connexions `http://` lorsqu’un proxy HTTP est configuré. Sans proxy, le HTTP simple utilise libuv.
 - Un serveur ArangoDB accessible par son API HTTP. Les tests d’intégration couvrent ArangoDB `3.12`.
 
