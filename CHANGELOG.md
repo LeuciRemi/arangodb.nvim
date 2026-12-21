@@ -4,6 +4,10 @@ All notable changes to arangodb.nvim are documented here.
 
 ## [Unreleased]
 
+### Changed
+
+- Test against snacks.nvim v2.32.0 and ArangoDB 3.12.15, and format with StyLua 2.7.0.
+
 ## [0.7.0] - 2026-11-11
 
 ### Added

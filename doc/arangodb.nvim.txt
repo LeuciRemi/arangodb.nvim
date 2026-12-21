@@ -49,7 +49,7 @@ curl when an HTTP proxy is configured; HTTPS uses curl.
 REQUIREMENTS                                      *arangodb.nvim-requirements*
 
 - Neovim >= 0.10
-- folke/snacks.nvim with its picker enabled (v2.31.0 is tested in CI)
+- folke/snacks.nvim with its picker enabled (v2.32.0 is tested in CI)
 - curl for https:// connections, and for http:// connections when a proxy
   environment variable is set
 - an ArangoDB server reachable through its HTTP API (3.12 is tested)
