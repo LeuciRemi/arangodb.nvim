@@ -4,6 +4,8 @@ All notable changes to arangodb.nvim are documented here.
 
 ## [Unreleased]
 
+## [0.7.2] - 2026-12-25
+
 ### Changed
 
 - Search documents with a literal `REGEX_TEST` when the text is ASCII, which made such searches at least four times faster on 300,000 documents. It also matches equivalent letters, for example `ss` and `ß`, but no longer matches Latin digits with digits of other scripts. Text with accents keeps the previous filter.
@@ -163,6 +165,7 @@ All notable changes to arangodb.nvim are documented here.
 
 - Collection editor transitions close the active picker cleanly and no longer recreate an existing Snacks backdrop, preventing background flicker.
 
+[0.7.2]: https://github.com/LeuciRemi/arangodb.nvim/compare/v0.7.1...v0.7.2
 [0.7.1]: https://github.com/LeuciRemi/arangodb.nvim/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/LeuciRemi/arangodb.nvim/compare/v0.6.2...v0.7.0
 [0.6.2]: https://github.com/LeuciRemi/arangodb.nvim/compare/v0.6.1...v0.6.2
