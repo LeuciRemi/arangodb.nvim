@@ -231,54 +231,170 @@ return {
     h.matches("/_api/cursor/lost%-cursor$", deleted_path)
   end),
 
-  h.test("cursor-backed browsing reads one page at a time asynchronously", function()
-    local requests = {}
+  h.test("browsing requests bounded pages that can be repeated", function()
+    local queries = {}
     with_client(function(opts)
-      requests[#requests + 1] = vim.deepcopy(opts)
-      if opts.method == "POST" then
-        return json_response({
-          result = {
-            { _id = "items/a", _key = "a" },
-            { _id = "items/b", _key = "b" },
-          },
-          count = 3,
-          hasMore = true,
-          id = "cursor-1",
-        })
+      if opts.path:match("/_api/collection/items/count$") then
+        return json_response({ count = 3 })
       end
+      local payload = vim.json.decode(opts.body)
+      queries[#queries + 1] = payload
+      local rows = { { _id = "items/a", _key = "a" }, { _id = "items/b", _key = "b" }, { _id = "items/c", _key = "c" } }
       return json_response({
-        result = { { _id = "items/c", _key = "c" } },
+        result = vim.list_slice(rows, payload.bindVars.offset + 1, payload.bindVars.offset + payload.bindVars.limit),
         hasMore = false,
       })
     end, function(client)
-      local first
-      client.browse_collection_async(config, "items", "_key", "", 2, nil, nil, function(err, data)
-        assert(not err, tostring(err))
-        first = data
-      end)
-      assert(vim.wait(1000, function()
-        return first ~= nil
-      end))
-      h.eq(2, #first.items)
-      h.eq(3, first.total_count)
-      h.eq("cursor-1", first.cursor_id)
+      local function browse(search, offset)
+        local page
+        client.browse_collection_async(config, "items", "_key", search, 2, offset, nil, function(err, data)
+          assert(not err, tostring(err))
+          page = data
+        end)
+        assert(vim.wait(1000, function()
+          return page ~= nil
+        end))
+        return page
+      end
 
-      local second
-      client.browse_collection_async(config, "items", "_key", "", 2, first.cursor_id, nil, function(err, data)
+      local first = browse("", 0)
+      h.eq(2, #first.items)
+      h.eq(true, first.has_more)
+      h.eq(3, first.total_count)
+
+      browse("", 2)
+      local again = browse("", 2)
+      h.eq(1, #again.items)
+      h.eq("c", again.items[1].key)
+      h.eq(false, again.has_more)
+
+      h.eq(nil, browse("É", 0).total_count)
+    end)
+    h.eq(nil, queries[1].count)
+    h.matches("SORT doc%._key ASC\nLIMIT @offset, @limit", queries[1].query)
+    h.eq("É", queries[4].bindVars.search)
+    h.matches("LOWER%(@search%)", queries[4].query)
+  end),
+
+  h.test("browse sorts break ties so that pages never overlap", function()
+    with_client(function()
+      error("browse_query must not send a request")
+    end, function(client)
+      local function sort_of(sort)
+        return client.browse_query("items", "_key", "", sort, 10).query:match("SORT ([^\n]+)")
+      end
+      h.eq('doc["n"] DESC, doc._key ASC', sort_of({ field = "n", direction = "DESC" }))
+      h.eq('doc["_key"] DESC', sort_of({ field = "_key", direction = "DESC" }))
+      require("arangodb.config").setup({ default_sort = "doc.created DESC" })
+      local sorted = sort_of(nil)
+      require("arangodb.config").setup()
+      h.eq("doc.created DESC, doc._key ASC", sorted)
+    end)
+  end),
+
+  h.test("related lookups by key use the primary index", function()
+    local query
+    with_client(function(opts)
+      query = vim.json.decode(opts.body).query
+      return json_response({ result = {}, hasMore = false })
+    end, function(client)
+      local page
+      client.browse_related_collection_async(config, "items", "_key", { "29" }, "", 10, 0, function(err, data)
         assert(not err, tostring(err))
-        second = data
+        page = data
       end)
       assert(vim.wait(1000, function()
-        return second ~= nil
+        return page ~= nil
       end))
-      h.eq(1, #second.items)
-      h.eq(false, second.has_more)
     end)
-    h.eq("POST", requests[1].method)
-    h.eq(2, vim.json.decode(requests[1].body).batchSize)
-    h.eq(false, vim.json.decode(requests[1].body).query:find("LIMIT", 1, true) ~= nil)
-    h.eq("PUT", requests[2].method)
-    h.matches("/_api/cursor/cursor%-1$", requests[2].path)
+    h.matches("FILTER doc%._key IN @values", query)
+  end),
+
+  h.test("saving a document keeps the exact text of untouched numbers", function()
+    local stored =
+      '{"_id":"items/a","_key":"a","big":9007199254740993,"f":0.30000000000000004,"p":0.07,"imei":490154203237518,"n":[1.5,1e300,-0,1e999]}'
+    local sent
+    with_client(function(opts)
+      if opts.method == "PUT" then
+        sent = opts.body
+      end
+      return { status = 200, body = stored }
+    end, function(client)
+      local loaded = client.get_document(config, "items/a")
+      for _, text in ipairs({ "9007199254740993", "0.30000000000000004", "0.07", "490154203237518", "1.5", "1e300" }) do
+        assert(loaded.preview:find("%f[%d]" .. vim.pesc(text) .. "%f[^%d]"), text .. " is altered in the buffer")
+      end
+      client.save_document(config, "items/a", require("arangodb.json").decode(loaded.preview))
+    end)
+    for _, text in ipairs({
+      '"big":9007199254740993',
+      '"f":0.30000000000000004',
+      '"p":0.07',
+      '"imei":490154203237518',
+      "[1.5,1e300,-0,1e999]",
+    }) do
+      assert(sent:find(text, 1, true), text .. " is altered in the request: " .. sent)
+    end
+  end),
+
+  h.test("numbers in invalid positions stay invalid", function()
+    local json = require("arangodb.json")
+    for _, text in ipairs({ "{0.07:1}", "{-0:1}", "[00.10]", "[1.5.5]", '{"a":0.07x}', "" }) do
+      h.eq(false, (pcall(json.decode, text)), text)
+    end
+    h.eq('{"a":"x \\"1.07, 0.07: y"}', json.encode(json.decode('{"a":"x \\"1.07, 0.07: y"}')))
+    with_client(function()
+      error("an invalid key must not be sent")
+    end, function(client)
+      h.fails("must contain _key", function()
+        client.create_document(config, "items", json.decode('{"_key":9007199254740993}'))
+      end)
+    end)
+  end),
+
+  h.test("a timed out AQL write warns that it may still commit and drops cached metadata", function()
+    local timeouts = {}
+    with_client(function(opts)
+      timeouts[#timeouts + 1] = opts.timeout
+      error(require("arangodb.errors").new({ kind = "transport", message = "request timed out" }), 0)
+    end, function(client)
+      local cache = require("arangodb.cache")
+      local original = cache.invalidate
+      local invalidated = 0
+      cache.invalidate = function(...)
+        invalidated = invalidated + 1
+        return original(...)
+      end
+      local function run(opts)
+        local failure
+        client.execute_aql_async(config, "RETURN 1", nil, opts, function(err)
+          failure = err
+        end)
+        assert(vim.wait(1000, function()
+          return failure ~= nil
+        end))
+        return failure
+      end
+      local write = run({ modification = true, max_runtime = 120 })
+      local read = run({})
+      cache.invalidate = original
+      h.eq(true, require("arangodb.errors").is(write, "transport"))
+      h.matches("may still complete this write", write.message)
+      h.eq("request timed out", read.message)
+      h.eq(1, invalidated)
+    end)
+    h.eq({ 125000, 30000 }, timeouts)
+  end),
+
+  h.test("long field values are never cut inside a character", function()
+    with_client(function()
+      return json_response({ result = { { _id = "items/a", _key = "a", name = "aéé" } }, hasMore = false })
+    end, function(client)
+      require("arangodb.config").setup({ truncate_length = 3 })
+      local page = client.browse_collection(config, "items", "name", "a", 0, 1)
+      require("arangodb.config").setup()
+      h.eq("a...", page.items[1].field_value_text)
+    end)
   end),
 
   h.test("cached async requests can start from a fast event", function()
@@ -694,6 +810,43 @@ return {
     end)
   end),
 
+  h.test("duplication cancelled while the target is created still removes it", function()
+    local deleted_path
+    with_client(function(opts)
+      if opts.path:match("/_api/index%?collection=source$") then
+        return json_response({ indexes = {} })
+      elseif opts.method == "GET" then
+        return json_response({ name = "source", type = 2 })
+      elseif opts.method == "DELETE" then
+        deleted_path = opts.path
+        return json_response({ id = "target" })
+      end
+      error("unexpected request: " .. opts.method .. " " .. opts.path)
+    end, function(client)
+      local created
+      client.create_collection_async = function(_, _, _, _, done)
+        created = done
+        return {
+          cancel = function()
+            error("the creation request must not be aborted")
+          end,
+        }
+      end
+      local task = client.duplicate_collection_async(config, "source", "target", function(err)
+        error("successful cancellation must not call back: " .. tostring(err))
+      end)
+      assert(vim.wait(1000, function()
+        return created ~= nil
+      end))
+      task.cancel()
+      created(nil, { name = "target" })
+      assert(vim.wait(1000, function()
+        return deleted_path ~= nil
+      end))
+      h.matches("/_api/collection/target$", deleted_path)
+    end)
+  end),
+
   h.test("collection duplication reports cancellation cleanup failures", function()
     with_client(function(opts)
       if opts.path:match("/_api/collection/source/properties$") then
@@ -816,7 +969,7 @@ return {
       client.create_index_async(
         config,
         "items",
-        { type = "persistent", fields = { "email" }, id = "ignored" },
+        { type = "inverted", fields = { "email" }, analyzer = "text_en", id = "ignored" },
         done("created")
       )
       client.delete_index_async(config, "items/1", done("deleted"))
@@ -826,6 +979,7 @@ return {
       h.eq("primary", values.indexes[1].type)
       h.eq("strict", values.properties.schema.level)
       h.eq(nil, vim.json.decode(requests[3].body).id)
+      h.eq("text_en", vim.json.decode(requests[3].body).analyzer)
       h.eq("items/1", values.deleted.id)
     end)
   end),
@@ -914,12 +1068,12 @@ return {
     end, function(client)
       local view = client.browse_query("items", "_key", "Alp", { field = "created", direction = "DESC" }, 25)
       h.matches("FOR doc IN @@collection", view.query)
-      h.matches('FILTER CONTAINS%(LOWER%(TO_STRING%(doc%["_key"%]%)%), @search%)', view.query)
+      h.matches('FILTER CONTAINS%(LOWER%(TO_STRING%(doc%["_key"%]%)%), LOWER%(@search%)%)', view.query)
       h.matches('SORT doc%["created"%] DESC', view.query)
       h.matches("LIMIT @limit", view.query)
       h.matches("RETURN doc$", view.query)
       h.eq("items", view.bind_vars["@collection"])
-      h.eq("alp", view.bind_vars.search)
+      h.eq("Alp", view.bind_vars.search)
       h.eq(25, view.bind_vars.limit)
 
       local plain = client.browse_query("items", "_key", "", nil, 10)

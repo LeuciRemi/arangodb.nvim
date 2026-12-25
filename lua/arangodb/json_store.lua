@@ -3,6 +3,7 @@
 --- writing the same file cannot silently lose each other's entries.
 local M = {}
 
+local json = require("arangodb.json")
 local uv = vim.uv or vim.loop
 
 local DEFAULT_LOCK_TIMEOUT = 1000
@@ -44,7 +45,7 @@ function M.read(path)
   if content == "" then
     return {}
   end
-  local ok, decoded = pcall(vim.json.decode, content)
+  local ok, decoded = pcall(json.decode, content)
   if not ok or type(decoded) ~= "table" or not require("arangodb.utils").is_list(decoded) then
     return {}, true
   end
@@ -74,7 +75,7 @@ local function back_up_corrupt(path, label, title)
 end
 
 local function write_entries(path, entries, label)
-  local encoded = vim.json.encode(entries)
+  local encoded = json.encode(entries)
   local fd, temporary = uv.fs_mkstemp(path .. ".tmp.XXXXXX")
   assert(fd, temporary)
   local ok, err = pcall(function()

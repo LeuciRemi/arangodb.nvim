@@ -255,7 +255,8 @@ Pour signaler un bug, joignez `:messages` et les versions demandées dans [CONTR
 
 ## Limites
 
-- L’annulation AQL ferme les curseurs connus, mais une requête serveur en cours peut continuer ; utilisez `aql.max_runtime` pour borner son exécution.
+- L’annulation AQL ferme les curseurs connus, mais une requête serveur en cours peut continuer ; utilisez `aql.max_runtime` pour borner son exécution. Une écriture dont le délai est dépassé peut tout de même aboutir sur le serveur.
+- Les pages de documents sont des requêtes indépendantes : des ajouts ou suppressions pendant la navigation peuvent décaler les pages suivantes.
 - Les relations sont détectées par échantillonnage et heuristiques ; les graphes sont affichés sous forme de voisinages textuels bornés.
 - Une commande externe de mot de passe peut brièvement bloquer Neovim.
 

@@ -203,7 +203,7 @@ The values above are defaults, not a required setup template. Useful distinction
 | `aql_batch_size` | Batch size for other client AQL operations (1000) |
 | `field_sample_size` | Documents inspected to discover fields (200); fields absent from this sample may not be offered |
 | `cache_ttl` | Metadata cache lifetime in milliseconds (5000); `0` disables it |
-| `http_timeout` | Timeout per HTTP request in milliseconds (30000) |
+| `http_timeout` | Timeout per HTTP request in milliseconds (30000); AQL execution waits longer when `aql.max_runtime` allows it |
 | `aql.cursor_ttl` | Server cursor lifetime in seconds (300) |
 | `aql.max_runtime` | Query runtime limit in seconds; `nil` uses the server default |
 | `diagnostics.max_size` | Journal rotation threshold in bytes (1048576); the previous file is kept as `.1` |
@@ -383,7 +383,8 @@ For a bug report, include the output of `:messages` and the versions listed in [
 
 ## Limitations
 
-- AQL cancellation closes known cursors, but an in-flight server query may continue; set `aql.max_runtime` to bound execution.
+- AQL cancellation closes known cursors, but an in-flight server query may continue; set `aql.max_runtime` to bound execution. A write that times out may still complete on the server.
+- Document pages are independent queries: documents inserted or deleted while browsing can shift the following pages.
 - Related-document discovery is heuristic and sampled; graph exploration is a bounded textual view.
 - External password commands may briefly block Neovim while resolving a secret.
 

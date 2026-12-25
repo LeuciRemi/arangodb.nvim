@@ -4,6 +4,7 @@ local M = {}
 local ui = require("arangodb.browser.ui")
 local client = require("arangodb.client")
 local core = require("arangodb.core")
+local json = require("arangodb.json")
 
 local sessions = {}
 
@@ -22,8 +23,8 @@ end
 local function node_label(vertex)
   for _, field in ipairs({ "name", "title", "label", "_key", "_id" }) do
     local value = vertex[field]
-    if value ~= nil and value ~= vim.NIL then
-      return tostring(value)
+    if value ~= nil and value ~= vim.NIL and type(value) ~= "table" then
+      return (json.text(value):gsub("[\r\n]+", " "))
     end
   end
   return "?"

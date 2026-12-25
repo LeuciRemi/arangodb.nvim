@@ -887,6 +887,59 @@ return {
     end
   end),
 
+  h.test("a cursor is dropped when a transport failure makes its position unknown", function()
+    local original_notify = vim.notify
+    local closed
+    local fetches = 0
+    local ok, err = xpcall(function()
+      with_aql(
+        base_client({
+          execute_aql_async = function(_, _, _, _, done)
+            return async({ result = { 1 }, count = 3, hasMore = true, id = "cursor-1" }, done)
+          end,
+          next_aql_page_async = function(_, _, done)
+            fetches = fetches + 1
+            return async_error(
+              require("arangodb.errors").new({ kind = "transport", message = "request timed out" }),
+              done
+            )
+          end,
+          close_cursor_async = function(_, cursor_id)
+            closed = cursor_id
+          end,
+        }),
+        function(aql)
+          local messages = {}
+          vim.notify = function(message)
+            messages[#messages + 1] = message
+          end
+          local session = aql.open({ config = config, query = "FOR value IN 1..3 RETURN value" })
+          vim.api.nvim_buf_call(session.query_buf, function()
+            vim.cmd("ArangoAqlExecute")
+          end)
+          assert(vim.wait(1000, function()
+            return session.result_buf ~= nil
+          end))
+          vim.api.nvim_buf_call(session.result_buf, function()
+            vim.cmd("ArangoAqlNextPage")
+            assert(vim.wait(1000, function()
+              return closed ~= nil
+            end))
+            vim.cmd("ArangoAqlNextPage")
+          end)
+          h.eq("cursor-1", closed)
+          h.eq(1, fetches)
+          h.eq(1, session.page_index)
+          h.matches("execute the query again", messages[#messages])
+        end
+      )
+    end, debug.traceback)
+    vim.notify = original_notify
+    if not ok then
+      error(err, 0)
+    end
+  end),
+
   h.test("read AQL queries skip the explain round trip", function()
     local explains = 0
     local executions = 0

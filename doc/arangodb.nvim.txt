@@ -24,7 +24,7 @@ INTRODUCTION                                              *arangodb.nvim-intro*
 
 arangodb.nvim provides a picker-based interface for ArangoDB. It can:
 
-- browse databases, collections, and cursor-paginated documents asynchronously
+- browse databases, collections, and paginated documents asynchronously
 - search sampled document fields, sort collection views, and reopen a view in
   AQL
 - edit, validate, explain, execute, and profile AQL queries
@@ -258,7 +258,7 @@ field_sample_size ~
     Documents sampled when discovering filter and reverse-relation fields.
 
 page_size ~
-    Documents requested per ArangoDB cursor page.
+    Documents requested per picker page.
 
 json_indent ~
     Spaces used to format JSON buffers and previews.
@@ -286,7 +286,9 @@ show_system_collections ~
     Include system collections in the collection picker.
 
 http_timeout ~
-    HTTP request timeout in milliseconds.
+    HTTP request timeout in milliseconds. AQL execution waits for
+    aql.max_runtime plus five seconds when that is longer, and collection
+    copies may run for up to one hour.
 
 tls_verify ~
     Verify HTTPS certificates. Disabling this is not recommended.
@@ -674,7 +676,7 @@ picker_keymaps.open_aql for a dedicated key.
   Sort by field…   prompt for an attribute path, then Ascending, Descending,
                    or Default order. The sort appears in the title and is kept
                    across paging, |:ArangoBack|, and |:ArangoResume|; changing
-                   it resets paging to page 1 with a fresh cursor.
+                   it resets paging to page 1.
   Open in AQL      open an AQL editor seeded with an equivalent query and its
                    bind variables: the collection through @@collection, the
                    active filter and sort, LIMIT set to the page size.
@@ -790,10 +792,12 @@ Developer commands:
 <
 
 Remote picker, document, collection, metadata, and graph operations are
-asynchronous and cancellable, and document pagination uses ArangoDB cursors.
+asynchronous and cancellable. Document pages are independent queries, so
+documents inserted or deleted while browsing can shift the following pages.
 Local password commands may briefly block while the configured process exits.
 Cancelling AQL closes known cursors and stops the local request. Without an
 aql.max_runtime value, an already running server query follows server limits.
+A write that times out may still complete on the server.
 HTTPS requires curl, and so does http:// when a proxy environment variable is
 set. Relation detection is heuristic. The graph explorer is a bounded textual
 neighborhood rather than a force-directed canvas. Collection duplication

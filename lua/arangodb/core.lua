@@ -394,12 +394,20 @@ function M.available_databases()
   return items
 end
 
---- Find a named database from the available connection list.
+--- Find a named database among configured, then discovered connections.
 function M.find_database(name)
-  for _, item in ipairs(M.available_databases()) do
+  local items, seen = configured_connections()
+  for _, item in ipairs(items) do
     if item.name == name then
       return item
     end
+  end
+  -- Discovery blocks on the network, so it only runs for unknown names.
+  if plugin_config().auto_discover and vim.tbl_contains(M.discover_databases(), name) then
+    local count = #items
+    add_connection(items, seen, name, M.arango_url(name))
+    -- An invalid URL is not added: never fall back to an unrelated connection.
+    return items[count + 1]
   end
 end
 

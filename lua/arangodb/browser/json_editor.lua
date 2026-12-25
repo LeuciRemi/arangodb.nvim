@@ -1,6 +1,7 @@
 --- Reusable JSON acwrite buffer for asynchronous ArangoDB metadata editors.
 local M = {}
 
+local json = require("arangodb.json")
 local utils = require("arangodb.utils")
 local editors = {}
 local pending = {}
@@ -15,7 +16,7 @@ end
 
 local function buffer_value(buf)
   local text = table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), "\n")
-  local ok, value = pcall(vim.json.decode, text)
+  local ok, value = pcall(json.decode, text)
   if not ok or type(value) ~= "table" or require("arangodb.utils").is_list(value) then
     error("The editor must contain a JSON object", 0)
   end

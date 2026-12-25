@@ -6,6 +6,7 @@ local collection_admin = require("arangodb.browser.collection_admin")
 local browser_ui = require("arangodb.browser.ui")
 local client = require("arangodb.client")
 local errors = require("arangodb.errors")
+local json = require("arangodb.json")
 local utils = require("arangodb.utils")
 
 -- Keep track of the active picker and of the back stack shared by picker views.
@@ -881,7 +882,7 @@ end
 local function get_current_document_payload(buf)
   local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
   local text = table.concat(lines, "\n")
-  local ok, decoded = pcall(vim.json.decode, text)
+  local ok, decoded = pcall(json.decode, text)
   if not ok or type(decoded) ~= "table" then
     error("Current buffer does not contain valid JSON")
   end
@@ -946,7 +947,7 @@ refresh_collection_document_buffers = function(config, old_collection, new_colle
 end
 
 local function try_decode_preview(item)
-  local ok, decoded = pcall(vim.json.decode, item.preview)
+  local ok, decoded = pcall(json.decode, item.preview)
   if ok and type(decoded) == "table" then
     return decoded
   end
@@ -959,7 +960,7 @@ local function scalar_text(value)
     return nil
   end
 
-  local text = tostring(value)
+  local text = json.text(value)
   if text == "" then
     return nil
   end
@@ -1540,11 +1541,13 @@ local function relation_browse_route(config, relation)
   local key = direct_relation_key(relation)
   if key then
     return {
-      kind = "collection",
+      kind = "related",
       config = config,
       collection = relation.collection,
       field = "_key",
-      search = key,
+      values = { key },
+      search = "",
+      prompt = relation.label,
     }
   end
 
@@ -2039,7 +2042,7 @@ function M.open_document(config, doc)
 
   local preview = doc.preview
   if not preview and type(doc.document) == "table" then
-    preview = vim.json.encode(doc.document)
+    preview = json.encode(doc.document)
   end
   preview = preview or "{}"
 
@@ -2403,6 +2406,8 @@ browse_collections = function(config, opts, prev_picker)
     finder = function(_, ctx)
       local search = ctx.filter.search or ""
       return function(cb)
+        -- Record the view before waiting: the picker may close first.
+        state.last_route = collections_route(config, opts, search)
         local err, collections = await_picker_request(ctx, function(done)
           return client.list_collection_details_async(config, done)
         end)
@@ -2729,15 +2734,7 @@ browse_collection = function(config, collection, field, initial_search, opts, pr
     end)
   end
 
-  local function close_active_cursor()
-    local last_page = meta.pages[#meta.pages]
-    if last_page and last_page.cursor_id and last_page.has_more then
-      client.close_cursor_async(config, last_page.cursor_id)
-    end
-  end
-
   local function reset_pages(search)
-    close_active_cursor()
     meta.search = search or ""
     meta.page_index = 1
     meta.offset = 0
@@ -2748,7 +2745,6 @@ browse_collection = function(config, collection, field, initial_search, opts, pr
   end
 
   local function invalidate_pages(page_index)
-    close_active_cursor()
     meta.pages = {}
     meta.page_index = math.max(tonumber(page_index) or 1, 1)
     meta.offset = (meta.page_index - 1) * meta.limit
@@ -2809,6 +2805,7 @@ browse_collection = function(config, collection, field, initial_search, opts, pr
     meta.total_count = data.total_count or meta.total_count
     meta.has_more = data.has_more or false
     meta.items = data.items or {}
+    state.last_route = current_route()
     local items = {}
     for index, entry in ipairs(meta.items) do
       items[#items + 1] = {
@@ -2821,7 +2818,7 @@ browse_collection = function(config, collection, field, initial_search, opts, pr
     return items
   end
 
-  local function request_cursor_page(ctx, search, cursor_id)
+  local function request_page(ctx, search, offset)
     return await_picker_request(ctx, function(done)
       if route_kind == "related" then
         return client.browse_related_collection_async(
@@ -2831,11 +2828,11 @@ browse_collection = function(config, collection, field, initial_search, opts, pr
           opts.values,
           search,
           meta.limit,
-          cursor_id,
+          offset,
           done
         )
       end
-      return client.browse_collection_async(config, collection, field, search, meta.limit, cursor_id, meta.sort, done)
+      return client.browse_collection_async(config, collection, field, search, meta.limit, offset, meta.sort, done)
     end)
   end
 
@@ -2843,31 +2840,54 @@ browse_collection = function(config, collection, field, initial_search, opts, pr
     if search ~= meta.search then
       reset_pages(search)
     end
+    -- Record the view before waiting: the picker may close first.
+    state.last_route = current_route()
 
-    while #meta.pages < meta.page_index do
-      local previous = meta.pages[#meta.pages]
-      if previous and not previous.has_more then
-        meta.page_index = math.max(#meta.pages, 1)
-        break
+    local past_end = false
+    local step = 1
+    while true do
+      local index = math.max(meta.page_index, 1)
+      meta.page_index = index
+      local page = meta.pages[index]
+      if not page then
+        local err
+        err, page = request_page(ctx, search, (index - 1) * meta.limit)
+        if err then
+          -- Step back so that the next-page action requests the failed page again.
+          meta.page_index = index - 1
+          meta.offset = math.max(index - 2, 0) * meta.limit
+          meta.items = {}
+          meta.has_more = true
+          return err
+        end
+        meta.pages[index] = page
       end
-      local err, data = request_cursor_page(ctx, search, previous and previous.cursor_id or nil)
-      if err then
-        -- The cursor may be dead: drop the cached page chain so the next
-        -- attempt starts a fresh query instead of retrying the same cursor.
-        -- Stepping back one page keeps the failed target reachable through
-        -- the next-page action, which also keeps has_more truthful.
-        invalidate_pages(math.max(meta.page_index - 1, 1))
-        meta.has_more = true
-        return err
-      end
-      meta.pages[#meta.pages + 1] = data
-    end
 
-    local page = meta.pages[meta.page_index]
-    if not page then
-      return nil, {}
+      if index > 1 and #(page.items or {}) == 0 then
+        -- Past the end: repeated key presses, deletions, or an outdated route.
+        meta.pages[index] = nil
+        local known = index - 1
+        while known > 0 and not meta.pages[known] do
+          known = known - 1
+        end
+        if known == index - 1 then
+          meta.pages[known].has_more = false
+          meta.page_index = known
+        elseif type(page.total_count) == "number" then
+          meta.page_index = math.min(math.max(math.ceil(page.total_count / meta.limit), 1), index - 1)
+        else
+          -- Without a total, step back faster and faster to an existing page,
+          -- then walk forward to the last one.
+          past_end = true
+          meta.page_index = math.max(index - step, known + 1)
+          step = step * 2
+        end
+      elseif past_end and page.has_more then
+        meta.page_index = index + 1
+      else
+        return nil, format_page(page, index)
+      end
     end
-    return nil, format_page(page, meta.page_index)
   end
 
   local picker
@@ -2927,7 +2947,6 @@ browse_collection = function(config, collection, field, initial_search, opts, pr
     end,
     on_close = function()
       cancel_picker_request(picker)
-      close_active_cursor()
       if state.picker == picker then
         state.picker = nil
       end
@@ -3157,26 +3176,7 @@ function M.open(opts)
     opts.pick_database = false
   end
 
-  local db_item = opts.database
-      and (arango.find_database(opts.database) or {
-        name = opts.database,
-        url = arango.arango_url(opts.database),
-      })
-    or arango.default_database()
-  if not db_item then
-    arango.notify_error("No ArangoDB database configured")
-    return
-  end
-
-  local resolved, config = pcall(arango.resolve_connection, db_item)
-  if not resolved then
-    arango.notify_error(config)
-    return
-  end
-  if not config then
-    arango.notify_error("Invalid ArangoDB connection URL for " .. tostring(db_item.name or "selected connection"))
-    return
-  end
+  local config
 
   local function with_collection_picker(allow_database_back)
     if opts.reset_history ~= false then
@@ -3189,7 +3189,29 @@ function M.open(opts)
     })
   end
 
+  -- Resolving a connection may run a password command, and looking one up may
+  -- discover databases, so do neither when the user is about to choose.
   if opts.pick_database == false then
+    local db_item = opts.database
+        and (arango.find_database(opts.database) or {
+          name = opts.database,
+          url = arango.arango_url(opts.database),
+        })
+      or arango.default_database()
+    if not db_item then
+      arango.notify_error("No ArangoDB database configured")
+      return
+    end
+    local resolved, connection = pcall(arango.resolve_connection, db_item)
+    if not resolved then
+      arango.notify_error(connection)
+      return
+    end
+    if not connection then
+      arango.notify_error("Invalid ArangoDB connection URL for " .. tostring(db_item.name or "selected connection"))
+      return
+    end
+    config = connection
     with_collection_picker(false)
     return
   end

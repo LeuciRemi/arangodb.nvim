@@ -72,6 +72,39 @@ return {
     vim.fn.delete(parent)
   end),
 
+  h.test("an incomplete export write keeps the previous file", function()
+    local result = require("arangodb.aql_result")
+    local uv = vim.uv or vim.loop
+    local directory = vim.fn.tempname()
+    vim.fn.mkdir(directory)
+    local path = directory .. "/export.csv"
+    vim.fn.writefile({ "original" }, path)
+    local original = uv.fs_write
+    uv.fs_write = function(fd, content, offset)
+      return original(fd, content:sub(1, 4), offset)
+    end
+    local ok, err = pcall(result.export, envelope, path, { overwrite = true })
+    uv.fs_write = original
+    h.eq(false, ok)
+    h.matches("incomplete write", tostring(err))
+    h.eq({ "original" }, vim.fn.readfile(path))
+    h.eq(1, #vim.fn.readdir(directory))
+    vim.fn.delete(directory, "rf")
+  end),
+
+  h.test("table headers escape Markdown separators and line breaks", function()
+    local markdown = require("arangodb.aql_result").table_text({ result = { { ["a|b\nc"] = 1 } } })
+    h.eq("| a\\|b\\nc |", vim.split(markdown, "\n")[2])
+  end),
+
+  h.test("exports keep the exact text of large and decimal numbers", function()
+    local rows = require("arangodb.json").decode(
+      '[{"n":9007199254740993,"f":0.07,"list":[0.07],"imei":490154203237518,"lat":48.12345678901234}]'
+    )
+    local csv = require("arangodb.aql_result").csv_text({ result = rows })
+    h.eq("f,imei,lat,list,n\r\n0.07,490154203237518,48.12345678901234,[0.07],9007199254740993\r\n", csv)
+  end),
+
   h.test("mixed tabular AQL values preserve complete rows", function()
     local result = require("arangodb.aql_result")
     local mixed = { result = { 1, { name = "Alice" }, { "nested", 2 }, vim.NIL } }

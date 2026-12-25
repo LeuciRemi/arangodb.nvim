@@ -3,6 +3,7 @@ local M = {}
 
 local core = require("arangodb.core")
 local errors = require("arangodb.errors")
+local json = require("arangodb.json")
 
 local function plugin_options()
   return require("arangodb.config").get()
@@ -37,7 +38,7 @@ function M.decode(response, context)
   local body = response.body or ""
   local decoded
   if body ~= "" then
-    local ok, value = pcall(vim.json.decode, body)
+    local ok, value = pcall(json.decode, body)
     if ok then
       decoded = value
     end
@@ -102,11 +103,11 @@ local function request_options(config, method, path, payload, opts)
     host = config.host,
     port = config.port,
     path = path,
-    body = payload ~= nil and vim.json.encode(payload) or nil,
+    body = payload ~= nil and json.encode(payload) or nil,
     headers = opts.headers,
     user = config.user,
     password = config.password,
-    timeout = options.http_timeout or 30000,
+    timeout = opts.timeout or options.http_timeout or 30000,
     tls_verify = options.tls_verify,
     tls_ca_file = options.tls_ca_file,
   }

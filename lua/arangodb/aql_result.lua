@@ -1,6 +1,7 @@
 --- AQL result formatting and export helpers.
 local M = {}
 
+local json = require("arangodb.json")
 local utils = require("arangodb.utils")
 
 local function scalar_text(value)
@@ -8,9 +9,9 @@ local function scalar_text(value)
     return "null"
   end
   if type(value) == "table" then
-    return vim.json.encode(value)
+    return json.encode(value)
   end
-  return tostring(value)
+  return json.text(value)
 end
 
 local function columns(rows)
@@ -40,7 +41,7 @@ local function cell(row, name, scalar_rows)
 end
 
 local function markdown_cell(value)
-  return value:gsub("\n", "\\n"):gsub("|", "\\|")
+  return (value:gsub("\n", "\\n"):gsub("|", "\\|"))
 end
 
 --- Render a result envelope as a compact Markdown table.
@@ -56,7 +57,7 @@ function M.table_text(envelope)
       tostring(envelope.count or #rows),
       tostring(envelope.hasMore == true)
     ),
-    "| " .. table.concat(names, " | ") .. " |",
+    "| " .. table.concat(vim.tbl_map(markdown_cell, names), " | ") .. " |",
     "| " .. table.concat(
       vim.tbl_map(function()
         return "---"
@@ -149,6 +150,9 @@ function M.export(envelope, path, opts)
     error("Unable to create temporary AQL export: " .. tostring(open_error), 0)
   end
   local written, write_error = uv.fs_write(fd, content, 0)
+  if written and written < #content then
+    written, write_error = nil, "incomplete write"
+  end
   local closed, close_error = uv.fs_close(fd)
   if not written or not closed then
     pcall(uv.fs_unlink, temporary)

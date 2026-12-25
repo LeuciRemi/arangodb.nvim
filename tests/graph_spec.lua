@@ -104,7 +104,7 @@ return {
         h.eq(2, opts.depth)
         return async({
           result = {
-            { vertex = { _id = "users/alice", name = "Alice" }, edge = vim.NIL, depth = 0 },
+            { vertex = { _id = "users/alice", name = "Alice\nSmith" }, edge = vim.NIL, depth = 0 },
             {
               vertex = { _id = "users/bob", name = "Bob" },
               edge = { _id = "knows/1", _from = "users/alice", _to = "users/bob" },

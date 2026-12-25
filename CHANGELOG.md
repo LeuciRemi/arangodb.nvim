@@ -6,7 +6,27 @@ All notable changes to arangodb.nvim are documented here.
 
 ### Changed
 
+- Browse collections and related documents with bounded `LIMIT` pages instead of server cursors, so ArangoDB no longer materializes the whole collection to show one page, and an idle picker no longer loses its cursor. Sorts are completed with `doc._key` to keep pages from overlapping.
+- Open a relation whose document is known with an exact key lookup in the related-document view, instead of a substring search over the whole collection.
+- Wait for `aql.max_runtime` plus five seconds when it exceeds `http_timeout`, and let collection copies run for up to one hour; both stay cancellable.
+- `browse_collection_async()` and `browse_related_collection_async()` in `arangodb.client` take a row offset where they took a cursor id.
+- Format large JSON results faster, and stop keeping undo history for AQL result buffers.
 - Test against snacks.nvim v2.32.0 and ArangoDB 3.12.15, and format with StyLua 2.7.0.
+
+### Fixed
+
+- Keep the exact text of numbers such as `0.07` or `9007199254740993` in document, metadata, bind-variable, and result buffers, and when saving or exporting them, instead of rounding them.
+- Request an interrupted document page again instead of silently skipping it when the next-page key is pressed repeatedly.
+- Close an AQL cursor after a timeout or connection failure, because retrying it could skip rows.
+- Fail an AQL export and keep the previous file when the content could only be written partially.
+- Forward every index definition attribute (`analyzer`, `fieldValueTypes`, `minLength`, and others) when creating an index or duplicating a collection.
+- Warn that a timed-out AQL write may still complete on the server, and drop cached metadata in that case.
+- Remove the target collection when a duplication is cancelled while that collection is being created.
+- Find documents when the search contains upper-case accented letters.
+- Render graph vertices whose name contains line breaks.
+- Restore the current search, page, and filter field with `:ArangoResume`.
+- Stop resolving the default connection, and its password command, before the database is chosen; look up configured databases before running discovery.
+- Never cut a truncated field value inside a character, and escape separators in Markdown table headers.
 
 ## [0.7.0] - 2026-11-11
 

@@ -1,6 +1,8 @@
 --- Shared utility functions used across ArangoDB modules.
 local M = {}
 
+local json = require("arangodb.json")
+
 --- Identify a resolved connection without exposing credentials in buffer names.
 function M.connection_id(config, resource_only)
   config = config or {}
@@ -97,59 +99,89 @@ function M.field_path_segments(field_path)
   return segments
 end
 
+local function compare_as_text(left, right)
+  return tostring(left) < tostring(right)
+end
+
 --- Pretty-print a Lua value as indented JSON text.
 --- When indent is omitted the configured json_indent option is used.
-function M.json_pretty(value, indent, depth)
+function M.json_pretty(value, indent)
   indent = indent or require("arangodb.config").get().json_indent or 2
-  depth = depth or 0
+  local encode = vim.json.encode
+  local number_text = json.number_text
+  local parts = {}
+  local size = 0
+  local breaks = {}
 
-  if value == vim.NIL then
-    return "null"
+  local function add(text)
+    size = size + 1
+    parts[size] = text
   end
 
-  if type(value) ~= "table" then
-    return vim.json.encode(value)
+  local function add_break(depth)
+    local text = breaks[depth]
+    if not text then
+      text = "\n" .. string.rep(" ", depth * indent)
+      breaks[depth] = text
+    end
+    add(text)
   end
 
-  local current_indent = string.rep(" ", depth * indent)
-  local next_indent = string.rep(" ", (depth + 1) * indent)
-
-  if M.is_list(value) then
-    if vim.tbl_isempty(value) then
-      return "[]"
+  local function write(item, depth)
+    if type(item) ~= "table" then
+      add(item == vim.NIL and "null" or number_text(item) or encode(item))
+      return
     end
 
-    local items = {}
-    for _, item in ipairs(value) do
-      items[#items + 1] = next_indent .. M.json_pretty(item, indent, depth + 1)
+    if M.is_list(item) then
+      if #item == 0 then
+        add("[]")
+        return
+      end
+      add("[")
+      for index = 1, #item do
+        if index > 1 then
+          add(",")
+        end
+        add_break(depth + 1)
+        write(item[index], depth + 1)
+      end
+      add_break(depth)
+      add("]")
+      return
     end
 
-    return string.format("[\n%s\n%s]", table.concat(items, ",\n"), current_indent)
+    local keys = {}
+    local only_strings = true
+    for key in pairs(item) do
+      keys[#keys + 1] = key
+      only_strings = only_strings and type(key) == "string"
+    end
+    if #keys == 0 then
+      add("{}")
+      return
+    end
+    if only_strings then
+      table.sort(keys)
+    else
+      table.sort(keys, compare_as_text)
+    end
+    add("{")
+    for index, key in ipairs(keys) do
+      if index > 1 then
+        add(",")
+      end
+      add_break(depth + 1)
+      add(encode(tostring(key)))
+      add(": ")
+      write(item[key], depth + 1)
+    end
+    add_break(depth)
+    add("}")
   end
 
-  local keys = {}
-  for key, _ in pairs(value) do
-    keys[#keys + 1] = key
-  end
-  table.sort(keys, function(left, right)
-    return tostring(left) < tostring(right)
-  end)
-
-  if #keys == 0 then
-    return "{}"
-  end
-
-  local items = {}
-  for _, key in ipairs(keys) do
-    items[#items + 1] = string.format(
-      "%s%s: %s",
-      next_indent,
-      vim.json.encode(tostring(key)),
-      M.json_pretty(value[key], indent, depth + 1)
-    )
-  end
-
-  return string.format("{\n%s\n%s}", table.concat(items, ",\n"), current_indent)
+  write(value, 0)
+  return table.concat(parts)
 end
 
 return M

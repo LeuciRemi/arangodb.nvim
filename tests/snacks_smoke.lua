@@ -97,7 +97,7 @@ package.loaded["arangodb.client"] = {
       items = {},
     }
   end,
-  browse_collection_async = function(_, _, _, search, limit, cursor_id, _, done)
+  browse_collection_async = function(_, _, _, search, limit, offset, _, done)
     vim.schedule(function()
       done(nil, {
         database = "test",
@@ -105,7 +105,7 @@ package.loaded["arangodb.client"] = {
         field = "_key",
         search = search,
         limit = limit,
-        total_count = cursor_id and nil or 1,
+        total_count = offset == 0 and 1 or nil,
         has_more = false,
         items = {
           {
@@ -144,7 +144,6 @@ package.loaded["arangodb.client"] = {
     end)
     return { cancel = function() end }
   end,
-  close_cursor_async = function() end,
 }
 
 require("snacks").setup({ picker = { enabled = true } })
@@ -265,7 +264,7 @@ assert(
     local pickers = require("snacks.picker.core.picker").get()
     return #pickers == 1 and pickers[1].finder:count() == 1
   end),
-  "Snacks document picker did not load a cursor page asynchronously"
+  "Snacks document picker did not load a page asynchronously"
 )
 local document_picker = require("snacks.picker.core.picker").get()[1]
 assert_navigation_modes(document_picker, {

@@ -182,6 +182,37 @@ return {
     vim.env.NVIM_ARANGO_REPORTING_URL = original
   end),
 
+  h.test("a configured database is found without discovery", function()
+    local config = require("arangodb.config")
+    local core = require("arangodb.core")
+    local client = require("arangodb.client")
+    config.setup({
+      auto_discover = true,
+      connections = { reporting = { url = "http://db.example.com:8529/reporting" } },
+    })
+    local network_calls = 0
+    local original = client.list_databases
+    client.list_databases = function()
+      network_calls = network_calls + 1
+      return { "remote" }
+    end
+    local ok, err = xpcall(function()
+      h.eq("http://db.example.com:8529/reporting", core.find_database("reporting").url)
+      h.eq(0, network_calls)
+      h.eq("remote", core.find_database("remote").name)
+      h.eq(nil, core.find_database("missing"))
+      h.eq(2, network_calls)
+      vim.env.NVIM_ARANGO_REMOTE_URL = "db.example.com:8529/remote"
+      h.eq(nil, core.find_database("remote"))
+    end, debug.traceback)
+    vim.env.NVIM_ARANGO_REMOTE_URL = nil
+    client.list_databases = original
+    config.setup()
+    if not ok then
+      error(err, 0)
+    end
+  end),
+
   h.test("command completion never queries the server", function()
     local config = require("arangodb.config")
     local client = require("arangodb.client")

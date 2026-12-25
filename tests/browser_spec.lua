@@ -693,7 +693,7 @@ return {
           return { database_item }
         end,
         default_database = function()
-          return database_item
+          error("the default database must not be resolved before the user chooses")
         end,
         find_database = function()
           return database_item
@@ -1160,20 +1160,20 @@ return {
     end
   end),
 
-  h.test("a failed next page retries with a fresh cursor query", function()
-    local cursors = {}
+  h.test("a failed next page is requested again at the same offset", function()
+    local offsets = {}
     local calls = 0
+    local page_size = require("arangodb.config").get().page_size
     local ok, err = xpcall(function()
       with_picker_harness(function(harness)
         with_browser({
-          browse_collection_async = function(_, _, _, _, _, cursor_id, _, done)
+          browse_collection_async = function(_, _, _, _, _, offset, _, done)
             calls = calls + 1
-            cursors[calls] = cursor_id
+            offsets[calls] = offset
             if calls == 1 then
               done(nil, {
                 total_count = 2,
                 has_more = true,
-                cursor_id = "cursor-1",
                 items = {
                   {
                     key = "a",
@@ -1186,11 +1186,10 @@ return {
                 },
               })
             else
-              done(require("arangodb.errors").new({ kind = "transport", message = "cursor is gone" }))
+              done(require("arangodb.errors").new({ kind = "transport", message = "connection lost" }))
             end
             return { cancel = function() end }
           end,
-          close_cursor_async = function() end,
         }, function(browser)
           browser.open({ kind = "collection", config = config, collection = "items", field = "_key" })
           local picker = harness.last()
@@ -1208,16 +1207,163 @@ return {
           local finder = picker.opts.finder(picker, ctx)
 
           finder(function() end)
-          h.eq(nil, cursors[1])
+          h.eq(0, offsets[1])
 
           picker.opts.actions.arango_next_page(picker)
           finder(function() end)
-          h.eq("cursor-1", cursors[2])
+          h.eq(page_size, offsets[2])
 
           picker.opts.actions.arango_next_page(picker)
           finder(function() end)
-          h.eq(nil, cursors[3])
+          h.eq(page_size, offsets[3])
           h.eq(3, calls)
+        end)
+      end)
+    end, debug.traceback)
+    if not ok then
+      error(err, 0)
+    end
+  end),
+
+  h.test("an interrupted page is requested again and resume keeps the current view", function()
+    local offsets = {}
+    local page_size = require("arangodb.config").get().page_size
+    local ok, err = xpcall(function()
+      with_picker_harness(function(harness)
+        with_browser({
+          browse_collection_async = function(_, _, _, _, _, offset, _, done)
+            offsets[#offsets + 1] = offset
+            local handle = { cancel = function() end }
+            if #offsets == 2 or #offsets == 4 then
+              return handle
+            end
+            done(nil, { has_more = true, items = { { key = tostring(offset), id = "items/a", preview = "{}" } } })
+            return handle
+          end,
+        }, function(browser)
+          browser.open({ kind = "collection", config = config, collection = "items", field = "_key" })
+          local picker = harness.last()
+          local function find(search, aborted)
+            local first
+            local ctx = {
+              filter = { search = search },
+              async = {
+                aborted = function()
+                  return false
+                end,
+                on = function() end,
+                suspend = function()
+                  if aborted then
+                    error("aborted", 0)
+                  end
+                end,
+                resume = function() end,
+              },
+            }
+            pcall(picker.opts.finder(picker, ctx), function(item)
+              first = first or item.item.key
+            end)
+            return first
+          end
+
+          find("alp")
+          picker.opts.actions.arango_next_page(picker)
+          h.eq(nil, find("alp", true))
+          h.eq(tostring(page_size), find("alp"))
+          h.eq({ 0, page_size, page_size }, offsets)
+
+          picker:close()
+          browser.resume()
+          h.eq("alp", harness.last().opts.search)
+
+          picker = harness.last()
+          find("beta", true)
+          picker:close()
+          browser.resume()
+          h.eq("beta", harness.last().opts.search)
+
+          picker = harness.last()
+          find("beta")
+          picker.opts.actions.arango_reset_search(picker)
+          pcall(find, "", true)
+          picker:close()
+          browser.resume()
+          h.eq("", harness.last().opts.search)
+        end)
+      end)
+    end, debug.traceback)
+    if not ok then
+      error(err, 0)
+    end
+  end),
+
+  h.test("paging past the end stops at the last page and a failed first page can be retried", function()
+    local requests = {}
+    local total = 0
+    local failing = false
+    local limit = require("arangodb.config").get().page_size
+    local ok, err = xpcall(function()
+      with_picker_harness(function(harness)
+        with_browser({
+          browse_collection_async = function(_, _, _, search, _, offset, _, done)
+            requests[#requests + 1] = offset
+            if failing then
+              done("unavailable")
+              return
+            end
+            local items = {}
+            for index = offset + 1, math.min(total, offset + limit) do
+              items[#items + 1] = { key = tostring(index), id = "items/" .. index, preview = "{}" }
+            end
+            done(nil, {
+              items = items,
+              has_more = total > offset + limit,
+              total_count = search == "" and total or nil,
+            })
+          end,
+        }, function(browser)
+          local function open(search, offset)
+            browser.open({
+              kind = "collection",
+              config = config,
+              collection = "items",
+              field = "_key",
+              search = search,
+              offset = offset,
+            })
+            requests = {}
+            return harness.last()
+          end
+          local function find(picker, search)
+            local first
+            local async = { on = function() end, suspend = function() end, resume = function() end }
+            async.aborted = function()
+              return false
+            end
+            picker.opts.finder(picker, { filter = { search = search }, async = async })(function(item)
+              first = first or item.item.key
+            end)
+            return first
+          end
+
+          total = 2 * limit + 1
+          local last = tostring(2 * limit + 1)
+          h.eq(last, find(open("", 99 * limit), ""))
+          h.eq({ 99 * limit, 2 * limit }, requests)
+          h.eq(last, find(open("alp", 99 * limit), "alp"))
+          h.eq(
+            { 99, 98, 96, 92, 84, 68, 36, 0, 1, 2 },
+            vim.tbl_map(function(offset)
+              return offset / limit
+            end, requests)
+          )
+
+          local picker = open("", 0)
+          failing = true
+          h.eq(nil, find(picker, ""))
+          failing = false
+          picker.opts.actions.arango_next_page(picker)
+          h.eq("1", find(picker, ""))
         end)
       end)
     end, debug.traceback)
@@ -1397,13 +1543,12 @@ return {
     local ok, err = xpcall(function()
       with_picker_harness(function(harness)
         with_browser({
-          browse_collection_async = function(_, _, _, _, _, cursor_id, sort, done)
-            requests[#requests + 1] = { cursor_id = cursor_id, sort = sort }
+          browse_collection_async = function(_, _, _, _, _, offset, sort, done)
+            requests[#requests + 1] = { offset = offset, sort = sort }
             page = page + 1
             done(nil, {
               total_count = 3,
               has_more = page < 3,
-              cursor_id = "cursor-" .. page,
               items = {
                 {
                   key = "a",
@@ -1417,7 +1562,6 @@ return {
             })
             return { cancel = function() end }
           end,
-          close_cursor_async = function() end,
         }, function(browser)
           browser.open({ kind = "collection", config = config, collection = "items", field = "_key" })
           local picker = harness.last()
@@ -1439,13 +1583,13 @@ return {
           h.eq(nil, requests[1].sort)
           picker.opts.actions.arango_next_page(picker)
           picker.opts.finder(picker, ctx())(function() end)
-          h.eq("cursor-1", requests[2].cursor_id)
+          h.eq(require("arangodb.config").get().page_size, requests[2].offset)
 
           picker.opts.actions.arango_sort(picker)
           h.eq(2, #requests)
           picker.opts.finder(picker, ctx())(function() end)
           h.eq(3, #requests)
-          h.eq(nil, requests[3].cursor_id)
+          h.eq(0, requests[3].offset)
           h.eq("created", requests[3].sort.field)
           h.eq("DESC", requests[3].sort.direction)
           h.matches("sort: created DESC", picker.title)

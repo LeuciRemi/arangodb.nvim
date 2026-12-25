@@ -4,7 +4,9 @@ local M = {}
 local browser_ui = require("arangodb.browser.ui")
 local client = require("arangodb.client")
 local core = require("arangodb.core")
+local errors = require("arangodb.errors")
 local history = require("arangodb.aql_history")
+local json = require("arangodb.json")
 local library = require("arangodb.aql_library")
 local result_view = require("arangodb.aql_result")
 local utils = require("arangodb.utils")
@@ -17,6 +19,7 @@ local save_named
 
 local diagnostic_namespace = vim.api.nvim_create_namespace("arangodb.nvim.aql")
 local modification_keywords = { "insert", "update", "replace", "remove", "upsert" }
+local CLOSED_CURSOR_MESSAGE = "The AQL cursor is closed; execute the query again to read more pages"
 local position_pattern = "at position (%d+):(%d+)"
 
 local function options()
@@ -80,7 +83,7 @@ local function parse_bind_vars(session)
     if text:sub(1, 1) ~= "{" then
       error("AQL bind variables must be a JSON object", 0)
     end
-    local ok, decoded = pcall(vim.json.decode, text)
+    local ok, decoded = pcall(json.decode, text)
     if not ok or type(decoded) ~= "table" then
       error("Invalid AQL bind variables JSON", 0)
     end
@@ -316,6 +319,14 @@ local function notify_busy()
   vim.notify("An AQL request is already in progress", vim.log.levels.INFO, { title = "ArangoDB AQL" })
 end
 
+-- After a transport failure the server may already have moved the cursor, so
+-- reading it again could silently skip rows. Drop it instead.
+local function drop_uncertain_cursor(session, err)
+  if errors.is(err, "transport") then
+    close_cursor(session)
+  end
+end
+
 -- Append a cursor page to the session exactly like interactive pagination does.
 local function append_page(session, data)
   if data.hasMore == true and (type(data.id) ~= "string" or data.id == "") and not session.cursor_id then
@@ -334,13 +345,14 @@ local function fetch_pages(session, callback)
     return
   end
   if not session.cursor_id then
-    callback("ArangoDB returned an incomplete AQL cursor response")
+    callback(CLOSED_CURSOR_MESSAGE)
     return
   end
   request(session, function(done)
     return client.next_aql_page_async(session.config, session.cursor_id, done)
   end, function(err, data)
     if err then
+      drop_uncertain_cursor(session, err)
       callback(err)
       return
     end
@@ -386,13 +398,14 @@ local function next_page(session)
     return
   end
   if not session.cursor_id then
-    notify_error("ArangoDB returned an incomplete AQL cursor response")
+    notify_error(CLOSED_CURSOR_MESSAGE)
     return
   end
   request(session, function(done)
     return client.next_aql_page_async(session.config, session.cursor_id, done)
   end, function(err, data)
     if err then
+      drop_uncertain_cursor(session, err)
       notify_error(err)
       return
     end
@@ -525,6 +538,8 @@ local function ensure_result_buffer(session)
   vim.bo[buf].buftype = "nofile"
   vim.bo[buf].bufhidden = "wipe"
   vim.bo[buf].swapfile = false
+  -- Undo would keep the text of every page rendered so far.
+  vim.bo[buf].undolevels = -1
   vim.bo[buf].filetype = "json"
   vim.bo[buf].modifiable = false
   vim.bo[buf].readonly = true

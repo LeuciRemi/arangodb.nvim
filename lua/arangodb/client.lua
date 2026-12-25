@@ -5,12 +5,16 @@ local async = require("arangodb.async")
 local cache = require("arangodb.cache")
 local core = require("arangodb.core")
 local errors = require("arangodb.errors")
+local json = require("arangodb.json")
 local transport = require("arangodb.client.transport")
 local utils = require("arangodb.utils")
 
 local function plugin_options()
   return require("arangodb.config").get()
 end
+
+-- Copying a large collection legitimately outlives `http_timeout`; it stays cancellable.
+local COPY_TIMEOUT = 3600000
 
 local function cache_ttl()
   return plugin_options().cache_ttl or 0
@@ -286,13 +290,18 @@ local function related_filter_clause(fields)
   local clauses = {}
 
   for _, field_name in ipairs(related_field_paths(fields)) do
-    local expression = field_expression(field_name)
-    clauses[#clauses + 1] = string.format(
-      "((IS_ARRAY(%s) AND LENGTH(FOR entry IN %s FILTER POSITION(@values, TO_STRING(entry)) LIMIT 1 RETURN 1) > 0) OR POSITION(@values, TO_STRING(%s)))",
-      expression,
-      expression,
-      expression
-    )
+    if field_name == "_key" or field_name == "_id" then
+      -- Always strings: a direct lookup uses the primary index instead of a scan.
+      clauses[#clauses + 1] = string.format("doc.%s IN @values", field_name)
+    else
+      local expression = field_expression(field_name)
+      clauses[#clauses + 1] = string.format(
+        "((IS_ARRAY(%s) AND LENGTH(FOR entry IN %s FILTER POSITION(@values, TO_STRING(entry)) LIMIT 1 RETURN 1) > 0) OR POSITION(@values, TO_STRING(%s)))",
+        expression,
+        expression,
+        expression
+      )
+    end
   end
 
   return table.concat(clauses, " OR ")
@@ -307,7 +316,7 @@ local function related_search_values(value)
       return
     end
 
-    local text = tostring(item)
+    local text = json.text(item)
     if seen[text] then
       return
     end
@@ -336,13 +345,13 @@ local function truncate_text(value, max_length)
 
   local text
   if type(value) == "string" then
-    text = value
+    text = json.text(value)
   elseif value == vim.NIL then
     text = "null"
   elseif value == nil then
     text = "null"
   else
-    text = vim.json.encode(value)
+    text = json.encode(value)
   end
 
   text = text:gsub("\n", " "):gsub("\r", " ")
@@ -350,7 +359,8 @@ local function truncate_text(value, max_length)
   if #text <= max_length then
     return text
   end
-  return text:sub(1, max_length - 1) .. "..."
+  -- Cut before the character holding the first dropped byte, never inside it.
+  return text:sub(1, max_length - 1 + vim.str_utf_start(text, max_length)) .. "..."
 end
 
 local function related_field_value_text(document, fields)
@@ -997,12 +1007,22 @@ function M.save_document_async(config, document_id, document, opts, callback)
 end
 
 --- Convert a browse sort choice into an AQL SORT expression.
+--- Ties are broken by `_key` so that successive LIMIT pages never overlap.
 local function sort_expression(sort)
+  local expression
   if type(sort) ~= "table" or type(sort.field) ~= "string" or sort.field == "" then
-    return plugin_options().default_sort or "doc._key ASC"
+    expression = plugin_options().default_sort or "doc._key ASC"
+    if expression:match("^%s*doc%._key%f[^%w_]") then
+      return expression
+    end
+  else
+    local direction = tostring(sort.direction or "ASC"):upper() == "DESC" and "DESC" or "ASC"
+    expression = field_expression(sort.field) .. " " .. direction
+    if sort.field == "_key" then
+      return expression
+    end
   end
-  local direction = tostring(sort.direction or "ASC"):upper() == "DESC" and "DESC" or "ASC"
-  return field_expression(sort.field) .. " " .. direction
+  return expression .. ", doc._key ASC"
 end
 
 --- Build the FOR/FILTER/SORT clauses shared by browse queries and AQL handoff.
@@ -1010,9 +1030,9 @@ local function browse_query_parts(collection, field, search, sort)
   local bind_vars = { ["@collection"] = collection }
   local query_lines = { "FOR doc IN @@collection" }
   if search ~= "" then
-    bind_vars.search = search:lower()
+    bind_vars.search = search
     query_lines[#query_lines + 1] =
-      string.format("FILTER CONTAINS(LOWER(TO_STRING(%s)), @search)", field_expression(field))
+      string.format("FILTER CONTAINS(LOWER(TO_STRING(%s)), LOWER(@search))", field_expression(field))
   end
   query_lines[#query_lines + 1] = "SORT " .. sort_expression(sort)
   return query_lines, bind_vars
@@ -1029,31 +1049,21 @@ function M.browse_query(collection, field, search, sort, limit)
   return { query = table.concat(query_lines, "\n"), bind_vars = bind_vars }
 end
 
-local function cursor_page_async(config, query, bind_vars, limit, cursor_id, callback)
-  if cursor_id then
-    return database_request_async(config, "PUT", "/_api/cursor/" .. core.url_encode(cursor_id), nil, callback)
-  end
-
-  local payload = {
-    query = query,
-    bindVars = bind_vars,
-    batchSize = limit,
-    count = true,
-  }
-  return database_request_async(config, "POST", "/_api/cursor", payload, callback)
-end
-
-local function browse_page(data, config, collection, field, search, limit, related)
+local function browse_page(data, config, collection, field, search, offset, limit, related)
+  local documents = data.result or {}
   local items = {}
-  for _, document in ipairs(data.result or {}) do
-    local fields = related and related_field_paths(field) or field
-    local value = related and nil or extract_value(document, field)
-    items[#items + 1] = {
+  for index = 1, math.min(#documents, limit) do
+    local document = documents[index]
+    local value = nil
+    if not related then
+      value = extract_value(document, field)
+    end
+    items[index] = {
       key = document._key,
       id = document._id,
-      field = fields,
+      field = field,
       field_value = value,
-      field_value_text = related and related_field_value_text(document, fields) or truncate_text(value),
+      field_value_text = related and related_field_value_text(document, field) or truncate_text(value),
       preview = utils.json_pretty(document),
     }
   end
@@ -1062,74 +1072,121 @@ local function browse_page(data, config, collection, field, search, limit, relat
     collection = collection,
     field = field,
     search = search,
+    offset = offset,
     limit = limit,
-    total_count = data.count,
-    has_more = data.hasMore == true,
-    cursor_id = data.id,
+    has_more = #documents > limit,
     items = items,
   }
 end
 
---- Browse one cursor-backed collection page without blocking Neovim.
-function M.browse_collection_async(config, collection, field, search, limit, cursor_id, sort, callback)
+--- Request one LIMIT page, plus the collection count when `with_count` is set.
+--- Pages keep no server cursor: ArangoDB reads only the rows needed, holds no
+--- collection lock between pages, and an aborted page can be requested again.
+local function limit_page_async(config, collection, query_lines, bind_vars, offset, limit, with_count, build, callback)
+  bind_vars.offset = offset
+  bind_vars.limit = limit + 1
+  vim.list_extend(query_lines, { "LIMIT @offset, @limit", "RETURN doc" })
+
+  local handles = {}
+  local finished = false
+  local pending = with_count and 2 or 1
+  local page
+  local total_count
+
+  local function cancel()
+    finished = true
+    for _, handle in ipairs(handles) do
+      handle.cancel()
+    end
+  end
+
+  local function complete_one()
+    pending = pending - 1
+    if finished or pending > 0 then
+      return
+    end
+    finished = true
+    page.total_count = total_count
+    callback(nil, page)
+  end
+
+  handles[1] = database_request_async(config, "POST", "/_api/cursor", {
+    query = table.concat(query_lines, "\n"),
+    bindVars = bind_vars,
+    batchSize = limit + 1,
+  }, function(err, data)
+    if finished then
+      return
+    end
+    local ok, value
+    if not err then
+      ok, value = pcall(build, data)
+    end
+    if not ok then
+      cancel()
+      callback(err or value)
+      return
+    end
+    page = value
+    complete_one()
+  end)
+  if with_count then
+    handles[2] = database_request_async(config, "GET", collection_path(collection) .. "/count", nil, function(err, data)
+      -- The total is informative: its failure must not hide the page.
+      total_count = not err and data.count or nil
+      complete_one()
+    end)
+  end
+
+  return { cancel = cancel }
+end
+
+--- Browse one collection page without blocking Neovim.
+function M.browse_collection_async(config, collection, field, search, limit, offset, sort, callback)
   field = field or "_key"
   search = search or ""
   limit = math.max(tonumber(limit) or 50, 1)
+  offset = math.max(tonumber(offset) or 0, 0)
 
   local query_lines, bind_vars = browse_query_parts(collection, field, search, sort)
-  query_lines[#query_lines + 1] = "RETURN doc"
-
-  return cursor_page_async(config, table.concat(query_lines, "\n"), bind_vars, limit, cursor_id, function(err, data)
-    if err then
-      callback(err)
-      return
-    end
-    local ok, page = pcall(browse_page, data, config, collection, field, search, limit, false)
-    if ok then
-      callback(nil, page)
-    else
-      callback(page)
-    end
-  end)
+  return limit_page_async(config, collection, query_lines, bind_vars, offset, limit, search == "", function(data)
+    return browse_page(data, config, collection, field, search, offset, limit, false)
+  end, callback)
 end
 
---- Browse one cursor-backed related-document page without blocking Neovim.
-function M.browse_related_collection_async(config, collection, field, value, search, limit, cursor_id, callback)
-  local values = related_search_values(value)
-  local fields = related_field_paths(field)
-  search = search or ""
-  limit = math.max(tonumber(limit) or 50, 1)
-
+--- Build the FOR/FILTER/SORT clauses of a related-document view.
+local function related_query_parts(collection, fields, value, search)
   local bind_vars = {
     ["@collection"] = collection,
-    values = values,
+    values = related_search_values(value),
   }
   local query_lines = {
     "FOR doc IN @@collection",
     "FILTER " .. related_filter_clause(fields),
   }
   if search ~= "" then
-    bind_vars.search = search:lower()
-    query_lines[#query_lines + 1] = "FILTER CONTAINS(LOWER(doc._id), @search) OR CONTAINS(LOWER(doc._key), @search)"
+    bind_vars.search = search
+    query_lines[#query_lines + 1] =
+      "FILTER CONTAINS(LOWER(doc._id), LOWER(@search)) OR CONTAINS(LOWER(doc._key), LOWER(@search))"
   end
-  query_lines[#query_lines + 1] = "SORT " .. (plugin_options().default_sort or "doc._key ASC")
-  query_lines[#query_lines + 1] = "RETURN doc"
-
-  return cursor_page_async(config, table.concat(query_lines, "\n"), bind_vars, limit, cursor_id, function(err, data)
-    if err then
-      callback(err)
-      return
-    end
-    local ok, page = pcall(browse_page, data, config, collection, fields, search, limit, true)
-    if ok then
-      callback(nil, page)
-    else
-      callback(page)
-    end
-  end)
+  query_lines[#query_lines + 1] = "SORT " .. sort_expression()
+  return query_lines, bind_vars
 end
 
---- Best-effort cleanup for a cursor abandoned by a picker.
+--- Browse one related-document page without blocking Neovim.
+function M.browse_related_collection_async(config, collection, field, value, search, limit, offset, callback)
+  local fields = related_field_paths(field)
+  search = search or ""
+  limit = math.max(tonumber(limit) or 50, 1)
+  offset = math.max(tonumber(offset) or 0, 0)
+
+  local query_lines, bind_vars = related_query_parts(collection, fields, value, search)
+  return limit_page_async(config, collection, query_lines, bind_vars, offset, limit, false, function(data)
+    return browse_page(data, config, collection, fields, search, offset, limit, true)
+  end, callback)
+end
+
+--- Best-effort cleanup for an abandoned AQL cursor.
 function M.close_cursor_async(config, cursor_id)
   if not cursor_id or cursor_id == "" then
     return
@@ -1155,6 +1212,16 @@ function M.explain_aql_async(config, query, bind_vars, callback)
   return database_request_async(config, "POST", "/_api/explain", payload, callback)
 end
 
+-- A write that outlives the client timeout may still commit on the server.
+local function ambiguous_write_error(err)
+  if not errors.is(err, "transport") or not err.message:find("timed out", 1, true) then
+    return err
+  end
+  return errors.new(vim.tbl_extend("force", err, {
+    message = err.message .. "\nThe server may still complete this write: check the data before running it again.",
+  }))
+end
+
 --- Execute an AQL query and return its first cursor page without blocking Neovim.
 function M.execute_aql_async(config, query, bind_vars, opts, callback)
   opts = opts or {}
@@ -1175,12 +1242,18 @@ function M.execute_aql_async(config, query, bind_vars, opts, callback)
     payload.options = query_options
   end
 
+  -- The runtime limit is enforced by the server, so wait slightly longer than it.
+  local timeout = math.max(plugin_options().http_timeout or 30000, opts.timeout or 0)
+  if type(opts.max_runtime) == "number" then
+    timeout = math.max(timeout, math.ceil(opts.max_runtime * 1000) + 5000)
+  end
   return database_request_async(config, "POST", "/_api/cursor", payload, function(err, data)
-    if not err and opts.modification == true then
+    if opts.modification == true then
       invalidate_cache(config)
+      err = ambiguous_write_error(err)
     end
     callback(err, data)
-  end)
+  end, { timeout = timeout })
 end
 
 --- Read the next page from an AQL cursor.
@@ -1244,7 +1317,7 @@ local function sanitize_new_document(collection, document)
   end
 
   local key = type(document._key) == "string" and vim.trim(document._key) or ""
-  if key == "" then
+  if key == "" or json.number_text(key) then
     error("Document payload must contain _key")
   end
 
@@ -1281,19 +1354,18 @@ local collection_create_properties = {
   "writeConcern",
 }
 
-local index_definition_properties = {
-  "cacheEnabled",
-  "deduplicate",
-  "estimates",
-  "expireAfter",
-  "fields",
-  "geoJson",
-  "inBackground",
-  "name",
-  "sparse",
-  "storedValues",
-  "type",
-  "unique",
+-- Attributes ArangoDB reports for an index but that do not define it. Everything
+-- else is forwarded, because valid attributes depend on the type and version.
+local index_state_properties = {
+  code = true,
+  error = true,
+  errorMessage = true,
+  figures = true,
+  id = true,
+  isBuilding = true,
+  isNewlyCreated = true,
+  progress = true,
+  selectivityEstimate = true,
 }
 
 local function copy_properties(source, names)
@@ -1301,6 +1373,16 @@ local function copy_properties(source, names)
   for _, name in ipairs(names) do
     if source[name] ~= nil and source[name] ~= vim.NIL then
       result[name] = vim.deepcopy(source[name])
+    end
+  end
+  return result
+end
+
+local function index_definition(source)
+  local result = {}
+  for name, value in pairs(source) do
+    if not index_state_properties[name] and value ~= vim.NIL then
+      result[name] = value
     end
   end
   return result
@@ -1318,7 +1400,7 @@ local function copyable_indexes(indexes)
   local result = {}
   for _, index in ipairs(indexes or {}) do
     if type(index) == "table" and index.type ~= "primary" and index.type ~= "edge" then
-      result[#result + 1] = copy_properties(index, index_definition_properties)
+      result[#result + 1] = index_definition(index)
     end
   end
   return result
@@ -1391,7 +1473,7 @@ function M.create_index(config, collection, definition)
     config,
     "POST",
     "/_api/index?collection=" .. core.url_encode(collection),
-    copy_properties(definition, index_definition_properties)
+    index_definition(definition)
   )
   invalidate_cache(config)
   return result
@@ -1406,7 +1488,7 @@ function M.create_index_async(config, collection, definition, callback)
     config,
     "POST",
     "/_api/index?collection=" .. core.url_encode(collection),
-    copy_properties(definition, index_definition_properties),
+    index_definition(definition),
     function(err, result)
       if not err then
         invalidate_cache(config)
@@ -1746,6 +1828,7 @@ function M.duplicate_collection_async(config, source, target, callback)
   local active
   local cancelled = false
   local cleaning = false
+  local creating = false
   local finished = false
   local target_name
   local task = {}
@@ -1805,7 +1888,9 @@ function M.duplicate_collection_async(config, source, target, callback)
       return
     end
     cancelled = true
-    if cleaning then
+    -- Aborting the creation request would leave a target nobody knows about:
+    -- let it finish, then its callback removes the collection.
+    if cleaning or creating then
       return
     end
     if active and active.cancel then
@@ -1862,7 +1947,16 @@ function M.duplicate_collection_async(config, source, target, callback)
           error("Unsupported collection type: " .. tostring(source_collection.type))
         end
         request_step(function(done)
-          return M.create_collection_async(config, target, collection_type, properties, done)
+          creating = true
+          return M.create_collection_async(config, target, collection_type, properties, function(err, created)
+            creating = false
+            if cancelled and not err then
+              target_name = created.name or target
+              cleanup("Collection duplication cancelled", true)
+              return
+            end
+            done(err, created)
+          end)
         end, function(created)
           target_name = created.name or target
           local index_number = 0
@@ -1889,6 +1983,7 @@ function M.duplicate_collection_async(config, source, target, callback)
                 {
                   batch_size = plugin_options().aql_batch_size or 1000,
                   modification = true,
+                  timeout = COPY_TIMEOUT,
                 },
                 done
               )
@@ -2021,70 +2116,19 @@ function M.search_related_async(config, field, value, limit, collection, callbac
   return task
 end
 
---- Browse related documents with pagination support for the live picker.
+--- Browse related documents synchronously.
 function M.browse_related_collection(config, collection, field, value, search, offset, limit)
-  local values = related_search_values(value)
   local fields = related_field_paths(field)
-  local filter_clause = related_filter_clause(fields)
-
   search = search or ""
   offset = math.max(tonumber(offset) or 0, 0)
   limit = math.max(tonumber(limit) or 50, 1)
 
-  local bind_vars = {
-    ["@collection"] = collection,
-    values = values,
-    offset = offset,
-    limit = limit + 1,
-  }
-
-  local query_lines = {
-    "FOR doc IN @@collection",
-    "FILTER " .. filter_clause,
-  }
-
-  if search ~= "" then
-    bind_vars.search = search:lower()
-    query_lines[#query_lines + 1] = "FILTER CONTAINS(LOWER(doc._id), @search) OR CONTAINS(LOWER(doc._key), @search)"
-  end
-
-  vim.list_extend(query_lines, {
-    "SORT " .. (plugin_options().default_sort or "doc._key ASC"),
-    "LIMIT @offset, @limit",
-    "RETURN doc",
-  })
-
+  local query_lines, bind_vars = related_query_parts(collection, fields, value, search)
+  bind_vars.offset = offset
+  bind_vars.limit = limit + 1
+  vim.list_extend(query_lines, { "LIMIT @offset, @limit", "RETURN doc" })
   local data = run_aql(config, table.concat(query_lines, "\n"), bind_vars)
-  local documents = vim.deepcopy(data.result or {})
-  local has_more = #documents > limit
-
-  while #documents > limit do
-    documents[#documents] = nil
-  end
-
-  local items = {}
-  for _, document in ipairs(documents) do
-    items[#items + 1] = {
-      key = document._key,
-      id = document._id,
-      field = fields,
-      field_value = nil,
-      field_value_text = related_field_value_text(document, fields),
-      preview = utils.json_pretty(document),
-    }
-  end
-
-  return {
-    database = config.database,
-    collection = collection,
-    field = fields,
-    search = search,
-    offset = offset,
-    limit = limit,
-    total_count = nil,
-    has_more = has_more,
-    items = items,
-  }
+  return browse_page(data, config, collection, fields, search, offset, limit, true)
 end
 
 --- Browse a collection page and return picker-ready preview items.
@@ -2097,43 +2141,11 @@ function M.browse_collection(config, collection, field, search, offset, limit, s
   local query_lines, bind_vars = browse_query_parts(collection, field, search, sort)
   bind_vars.offset = offset
   bind_vars.limit = limit + 1
-  vim.list_extend(query_lines, {
-    "LIMIT @offset, @limit",
-    "RETURN doc",
-  })
-
+  vim.list_extend(query_lines, { "LIMIT @offset, @limit", "RETURN doc" })
   local data = run_aql(config, table.concat(query_lines, "\n"), bind_vars)
-  local documents = vim.deepcopy(data.result or {})
-  local has_more = #documents > limit
-
-  while #documents > limit do
-    documents[#documents] = nil
-  end
-
-  local items = {}
-  for _, document in ipairs(documents) do
-    local value = extract_value(document, field)
-    items[#items + 1] = {
-      key = document._key,
-      id = document._id,
-      field = field,
-      field_value = value,
-      field_value_text = truncate_text(value),
-      preview = utils.json_pretty(document),
-    }
-  end
-
-  return {
-    database = config.database,
-    collection = collection,
-    field = field,
-    search = search,
-    offset = offset,
-    limit = limit,
-    total_count = get_collection_count(config, collection),
-    has_more = has_more,
-    items = items,
-  }
+  local page = browse_page(data, config, collection, field, search, offset, limit, false)
+  page.total_count = get_collection_count(config, collection)
+  return page
 end
 
 return M
