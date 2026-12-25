@@ -115,6 +115,17 @@ local function cancel_picker_request(picker)
   end
 end
 
+--- Finish a suspended finder while its picker is closing. Snacks otherwise drops
+--- the task before it handles the abort, then fails on the closed picker:
+--- https://github.com/folke/snacks.nvim/issues/3018
+local function stop_finder(picker)
+  local task = picker and picker.finder and picker.finder.task
+  if task and task:running() then
+    task:abort()
+    task:step()
+  end
+end
+
 local function picker_request(picker, title, starter, on_success, on_error)
   if picker and picker._arangodb_request then
     vim.notify("An ArangoDB operation is already in progress", vim.log.levels.INFO)
@@ -146,6 +157,10 @@ end
 
 --- Suspend a Snacks finder coroutine until a cancellable client request completes.
 local function await_picker_request(ctx, start)
+  if ctx.async:aborted() then
+    -- The picker closed before its finder started: send nothing.
+    error("aborted", 0)
+  end
   local request_error
   local result
   local completed = false
@@ -2442,6 +2457,7 @@ browse_collections = function(config, opts, prev_picker)
     end,
     on_close = function()
       cancel_picker_request(picker)
+      stop_finder(picker)
       if preview_request and preview_request.cancel then
         preview_request.cancel()
       end
@@ -2843,7 +2859,7 @@ browse_collection = function(config, collection, field, initial_search, opts, pr
     -- Record the view before waiting: the picker may close first.
     state.last_route = current_route()
 
-    local past_end = false
+    local first_empty
     local step = 1
     while true do
       local index = math.max(meta.page_index, 1)
@@ -2877,14 +2893,17 @@ browse_collection = function(config, collection, field, initial_search, opts, pr
           meta.page_index = math.min(math.max(math.ceil(page.total_count / meta.limit), 1), index - 1)
         else
           -- Without a total, step back faster and faster to an existing page,
-          -- then walk forward to the last one.
-          past_end = true
-          meta.page_index = math.max(index - step, known + 1)
+          -- then bisect to the last one.
+          first_empty = index
+          meta.page_index = known > 0 and math.floor((known + index) / 2) or math.max(index - step, 1)
           step = step * 2
         end
-      elseif past_end and page.has_more then
-        meta.page_index = index + 1
+      elseif first_empty and index + 1 < first_empty and page.has_more then
+        meta.page_index = math.floor((index + first_empty) / 2)
       else
+        if index + 1 == first_empty then
+          page.has_more = false
+        end
         return nil, format_page(page, index)
       end
     end
@@ -2947,6 +2966,7 @@ browse_collection = function(config, collection, field, initial_search, opts, pr
     end,
     on_close = function()
       cancel_picker_request(picker)
+      stop_finder(picker)
       if state.picker == picker then
         state.picker = nil
       end

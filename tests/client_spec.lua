@@ -847,6 +847,92 @@ return {
     end)
   end),
 
+  h.test("duplication reports a target whose creation outcome is unknown without deleting it", function()
+    local errors = require("arangodb.errors")
+    for _, cancel in ipairs({ false, true }) do
+      with_client(function(opts)
+        if opts.path:match("/_api/index%?collection=source$") then
+          return json_response({ indexes = {} })
+        elseif opts.method == "GET" then
+          return json_response({ name = "source", type = 2 })
+        end
+        error("unexpected request: " .. opts.method .. " " .. opts.path)
+      end, function(client)
+        local created, creation_opts, callback_error
+        client.create_collection_async = function(_, _, _, _, done, opts)
+          created, creation_opts = done, opts
+          return { cancel = function() end }
+        end
+        local task = client.duplicate_collection_async(config, "source", "target", function(err)
+          callback_error = err
+        end)
+        assert(vim.wait(1000, function()
+          return created ~= nil
+        end))
+        h.eq(3600000, creation_opts.timeout)
+        if cancel then
+          task.cancel()
+        end
+        created(errors.new({ kind = "transport", message = "connection reset" }))
+        h.matches("connection reset\nThe collection target may exist", tostring(callback_error))
+      end)
+    end
+  end),
+
+  h.test("duplication builds vector indexes after the copy and explains refused document keys", function()
+    for _, refused in ipairs({ false, true }) do
+      local steps = {}
+      with_client(function(opts)
+        if opts.path:match("/_api/index%?collection=source$") then
+          return json_response({
+            indexes = {
+              { type = "vector", name = "vec", fields = { "v" }, trainingState = "ready" },
+              { type = "persistent", name = "by_n", fields = { "n" } },
+            },
+          })
+        elseif opts.path:match("/_api/collection/target/count$") then
+          return json_response({ count = 2 })
+        elseif opts.method == "GET" then
+          return json_response({ name = "source", type = 2 })
+        elseif opts.method == "DELETE" then
+          steps[#steps + 1] = "delete"
+          return json_response({ id = "target" })
+        elseif opts.path:match("/_api/collection$") then
+          return json_response({ name = "target", type = 2 })
+        elseif opts.path:match("/_api/cursor$") then
+          steps[#steps + 1] = "copy"
+          if refused then
+            return json_response({ error = true, errorNum = 1466, errorMessage = "must not specify _key" }, 400)
+          end
+          return json_response({ result = {}, hasMore = false })
+        end
+        local index = vim.json.decode(opts.body)
+        h.eq(nil, index.trainingState)
+        steps[#steps + 1] = index.name
+        return json_response(index)
+      end, function(client)
+        local err, result
+        client.duplicate_collection_async(config, "source", "target", function(failure, value)
+          err, result = failure, value
+        end)
+        assert(vim.wait(1000, function()
+          return err ~= nil or result ~= nil
+        end))
+        local ok, sync = pcall(client.duplicate_collection, config, "source", "target")
+        h.eq(not refused, ok)
+        if refused then
+          h.eq({ "by_n", "copy", "delete", "by_n", "copy", "delete" }, steps)
+          h.matches("source cannot be duplicated", tostring(err))
+          h.matches("source cannot be duplicated", tostring(sync))
+        else
+          h.eq({ "by_n", "copy", "vec", "by_n", "copy", "vec" }, steps)
+          h.eq(2, result.copied_indexes)
+          h.eq(2, sync.copied_indexes)
+        end
+      end)
+    end
+  end),
+
   h.test("collection duplication reports cancellation cleanup failures", function()
     with_client(function(opts)
       if opts.path:match("/_api/collection/source/properties$") then
@@ -1068,13 +1154,20 @@ return {
     end, function(client)
       local view = client.browse_query("items", "_key", "Alp", { field = "created", direction = "DESC" }, 25)
       h.matches("FOR doc IN @@collection", view.query)
-      h.matches('FILTER CONTAINS%(LOWER%(TO_STRING%(doc%["_key"%]%)%), LOWER%(@search%)%)', view.query)
+      h.matches('FILTER REGEX_TEST%(TO_STRING%(doc%["_key"%]%), @search, true%)', view.query)
       h.matches('SORT doc%["created"%] DESC', view.query)
       h.matches("LIMIT @limit", view.query)
       h.matches("RETURN doc$", view.query)
       h.eq("items", view.bind_vars["@collection"])
       h.eq("Alp", view.bind_vars.search)
       h.eq(25, view.bind_vars.limit)
+
+      local escaped = client.browse_query("items", "_key", "5%_\\x(.", nil, 10)
+      h.eq("5\\%\\_\\\\x\\(\\.", escaped.bind_vars.search)
+
+      local accented = client.browse_query("items", "100%", "É_", nil, 10)
+      h.matches('FILTER CONTAINS%(LOWER%(TO_STRING%(doc%["100%%"%]%)%), LOWER%(@search%)%)', accented.query)
+      h.eq("É_", accented.bind_vars.search)
 
       local plain = client.browse_query("items", "_key", "", nil, 10)
       h.eq(nil, plain.bind_vars.search)

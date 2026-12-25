@@ -1025,14 +1025,31 @@ local function sort_expression(sort)
   return expression .. ", doc._key ASC"
 end
 
+--- Build a case-insensitive substring filter over AQL expressions.
+--- A literal regular expression avoids preparing a collation search for every row,
+--- but it does not match composed with decomposed accents, so other searches keep
+--- CONTAINS. LIKE is unsuitable: it misses very long values and some line breaks.
+local function search_clause(expressions, search, bind_vars)
+  local template = "CONTAINS(LOWER(TO_STRING(%s)), LOWER(@search))"
+  bind_vars.search = search
+  if not search:find("[\128-\255]") then
+    template = "REGEX_TEST(TO_STRING(%s), @search, true)"
+    bind_vars.search = search:gsub("%p", "\\%0")
+  end
+  local clauses = vim.tbl_map(function(expression)
+    return (template:gsub("%%s", function()
+      return expression
+    end))
+  end, expressions)
+  return "FILTER " .. table.concat(clauses, " OR ")
+end
+
 --- Build the FOR/FILTER/SORT clauses shared by browse queries and AQL handoff.
 local function browse_query_parts(collection, field, search, sort)
   local bind_vars = { ["@collection"] = collection }
   local query_lines = { "FOR doc IN @@collection" }
   if search ~= "" then
-    bind_vars.search = search
-    query_lines[#query_lines + 1] =
-      string.format("FILTER CONTAINS(LOWER(TO_STRING(%s)), LOWER(@search))", field_expression(field))
+    query_lines[#query_lines + 1] = search_clause({ field_expression(field) }, search, bind_vars)
   end
   query_lines[#query_lines + 1] = "SORT " .. sort_expression(sort)
   return query_lines, bind_vars
@@ -1165,9 +1182,7 @@ local function related_query_parts(collection, fields, value, search)
     "FILTER " .. related_filter_clause(fields),
   }
   if search ~= "" then
-    bind_vars.search = search
-    query_lines[#query_lines + 1] =
-      "FILTER CONTAINS(LOWER(doc._id), LOWER(@search)) OR CONTAINS(LOWER(doc._key), LOWER(@search))"
+    query_lines[#query_lines + 1] = search_clause({ "doc._id", "doc._key" }, search, bind_vars)
   end
   query_lines[#query_lines + 1] = "SORT " .. sort_expression()
   return query_lines, bind_vars
@@ -1366,6 +1381,7 @@ local index_state_properties = {
   isNewlyCreated = true,
   progress = true,
   selectivityEstimate = true,
+  trainingState = true,
 }
 
 local function copy_properties(source, names)
@@ -1396,14 +1412,45 @@ local function collection_create_payload(collection, type_code, properties)
   )
 end
 
+--- Return the definitions to create before the documents are copied, then those
+--- to create after: a vector index trained without documents stays unusable.
 local function copyable_indexes(indexes)
-  local result = {}
+  local before, after = {}, {}
   for _, index in ipairs(indexes or {}) do
     if type(index) == "table" and index.type ~= "primary" and index.type ~= "edge" then
-      result[#result + 1] = index_definition(index)
+      local list = index.type == "vector" and after or before
+      list[#list + 1] = index_definition(index)
     end
   end
-  return result
+  return before, after
+end
+
+-- Outside `_key` sharding, ArangoDB generates every document key itself.
+local function copy_error(err, source)
+  if not errors.is(err, "server") or err.error_num ~= 1466 then
+    return err
+  end
+  return errors.new(vim.tbl_extend("force", err, {
+    message = string.format(
+      "%s\n%s cannot be duplicated: ArangoDB only accepts existing document keys in collections sharded by _key.",
+      err.message,
+      source
+    ),
+  }))
+end
+
+-- The target cannot be removed safely here: another client may have created it.
+local function creation_error(err, target)
+  if not errors.is(err, "transport") then
+    return err
+  end
+  return errors.new(vim.tbl_extend("force", err, {
+    message = string.format(
+      "%s\nThe collection %s may exist on the server: check it before retrying.",
+      err.message,
+      target
+    ),
+  }))
 end
 
 --- Return all mutable and immutable properties reported for a collection.
@@ -1480,7 +1527,7 @@ function M.create_index(config, collection, definition)
 end
 
 --- Create an index without blocking Neovim.
-function M.create_index_async(config, collection, definition, callback)
+function M.create_index_async(config, collection, definition, callback, opts)
   if type(definition) ~= "table" then
     error("Index definition must be a JSON object")
   end
@@ -1494,7 +1541,8 @@ function M.create_index_async(config, collection, definition, callback)
         invalidate_cache(config)
       end
       callback(err, result)
-    end
+    end,
+    opts
   )
 end
 
@@ -1605,7 +1653,7 @@ function M.create_collection(config, collection, collection_type, properties)
 end
 
 --- Create a collection without blocking Neovim.
-function M.create_collection_async(config, collection, collection_type, properties, callback)
+function M.create_collection_async(config, collection, collection_type, properties, callback, opts)
   if type(properties) == "function" then
     callback = properties
     properties = nil
@@ -1632,7 +1680,8 @@ function M.create_collection_async(config, collection, collection_type, properti
         type = normalized_type,
         collection = created,
       })
-    end
+    end,
+    opts
   )
 end
 
@@ -1749,66 +1798,6 @@ function M.delete_collection_async(config, collection, callback)
       collection = deleted,
     })
   end)
-end
-
---- Create a new collection and copy every document from the source collection.
-function M.duplicate_collection(config, source, target)
-  source = vim.trim(source or "")
-  target = vim.trim(target or "")
-  if source == "" then
-    error("Missing source collection name")
-  end
-  if target == "" then
-    error("Missing target collection name")
-  end
-  if source == target then
-    error("The target collection name must be different")
-  end
-
-  local source_collection = database_request(config, "GET", collection_path(source))
-  local collection_type = collection_type_label(source_collection.type)
-  if collection_type ~= "document" and collection_type ~= "edge" then
-    error("Unsupported collection type: " .. tostring(source_collection.type))
-  end
-
-  local properties = M.collection_properties(config, source)
-  local indexes = copyable_indexes(M.list_indexes(config, source))
-  local created = M.create_collection(config, target, collection_type, properties)
-  local target_name = created.name or target
-
-  local copied, copy_error = pcall(function()
-    for _, definition in ipairs(indexes) do
-      M.create_index(config, target_name, definition)
-    end
-    run_aql(
-      config,
-      table.concat({
-        "FOR doc IN @@source",
-        'INSERT UNSET(doc, "_id", "_rev") INTO @@target',
-      }, "\n"),
-      {
-        ["@source"] = source,
-        ["@target"] = target_name,
-      }
-    )
-  end)
-  if not copied then
-    local cleaned, cleanup_error = pcall(M.delete_collection, config, target_name)
-    if not cleaned then
-      error(string.format("%s (cleanup also failed: %s)", tostring(copy_error), tostring(cleanup_error)), 0)
-    end
-    error(copy_error, 0)
-  end
-
-  return {
-    database = config.database,
-    source = source,
-    name = target_name,
-    type = collection_type,
-    copied_count = get_collection_count(config, target_name),
-    copied_indexes = #indexes,
-    collection = created.collection,
-  }
 end
 
 --- Duplicate documents, properties, and non-system indexes without blocking Neovim.
@@ -1929,7 +1918,7 @@ function M.duplicate_collection_async(config, source, target, callback)
 
   local source_collection
   local properties
-  local indexes
+  local indexes, late_indexes
   request_step(function(done)
     return database_request_async(config, "GET", collection_path(source), nil, done)
   end, function(value)
@@ -1941,7 +1930,7 @@ function M.duplicate_collection_async(config, source, target, callback)
       request_step(function(done)
         return M.list_indexes_async(config, source, done)
       end, function(value_indexes)
-        indexes = copyable_indexes(value_indexes)
+        indexes, late_indexes = copyable_indexes(value_indexes)
         local collection_type = collection_type_label(source_collection.type)
         if collection_type ~= "document" and collection_type ~= "edge" then
           error("Unsupported collection type: " .. tostring(source_collection.type))
@@ -1955,20 +1944,27 @@ function M.duplicate_collection_async(config, source, target, callback)
               cleanup("Collection duplication cancelled", true)
               return
             end
-            done(err, created)
-          end)
-        end, function(created)
-          target_name = created.name or target
-          local index_number = 0
-          local function create_next_index()
-            index_number = index_number + 1
-            local definition = indexes[index_number]
-            if definition then
-              request_step(function(done)
-                return M.create_index_async(config, target_name, definition, done)
-              end, create_next_index)
+            if cancelled and errors.is(err, "transport") then
+              complete(creation_error(err, target), nil, true)
               return
             end
+            done(err and creation_error(err, target), created)
+          end, { timeout = COPY_TIMEOUT })
+        end, function(created)
+          target_name = created.name or target
+          local function create_indexes(definitions, number, on_success)
+            local definition = definitions[number]
+            if not definition then
+              on_success()
+              return
+            end
+            request_step(function(done)
+              return M.create_index_async(config, target_name, definition, done, { timeout = COPY_TIMEOUT })
+            end, function()
+              create_indexes(definitions, number + 1, on_success)
+            end)
+          end
+          create_indexes(indexes, 1, function()
             request_step(function(done)
               return M.execute_aql_async(
                 config,
@@ -1985,33 +1981,55 @@ function M.duplicate_collection_async(config, source, target, callback)
                   modification = true,
                   timeout = COPY_TIMEOUT,
                 },
-                done
+                function(err, result)
+                  done(err and copy_error(err, source), result)
+                end
               )
             end, function(copy_result)
               if copy_result.hasMore == true and copy_result.id then
                 M.close_cursor_async(config, copy_result.id)
               end
-              request_step(function(done)
-                return database_request_async(config, "GET", collection_path(target_name) .. "/count", nil, done)
-              end, function(count)
-                complete(nil, {
-                  database = config.database,
-                  source = source,
-                  name = target_name,
-                  type = collection_type,
-                  copied_count = count.count or 0,
-                  copied_indexes = #indexes,
-                  collection = created.collection,
-                })
+              create_indexes(late_indexes, 1, function()
+                request_step(function(done)
+                  return database_request_async(config, "GET", collection_path(target_name) .. "/count", nil, done)
+                end, function(count)
+                  complete(nil, {
+                    database = config.database,
+                    source = source,
+                    name = target_name,
+                    type = collection_type,
+                    copied_count = count.count or 0,
+                    copied_indexes = #indexes + #late_indexes,
+                    collection = created.collection,
+                  })
+                end)
               end)
             end)
-          end
-          create_next_index()
+          end)
         end)
       end)
     end)
   end)
   return task
+end
+
+--- Duplicate a collection and wait for the result.
+function M.duplicate_collection(config, source, target)
+  local done, failure, result
+  local task = M.duplicate_collection_async(config, source, target, function(err, value)
+    done, failure, result = true, err, value
+  end)
+  local waited = vim.wait(COPY_TIMEOUT, function()
+    return done
+  end, 10)
+  if not waited then
+    task.cancel()
+    error("Collection duplication interrupted", 0)
+  end
+  if failure then
+    error(failure, 0)
+  end
+  return result
 end
 
 --- Search documents that refer to one or more related ids or keys.

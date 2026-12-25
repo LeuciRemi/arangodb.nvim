@@ -802,9 +802,12 @@ HTTPS requires curl, and so does http:// when a proxy environment variable is
 set. Relation detection is heuristic. The graph explorer is a bounded textual
 neighborhood rather than a force-directed canvas. Collection duplication
 copies the supported creation properties and non-system indexes;
-server-specific properties outside that supported set are not copied. Failure
-or cancellation after target creation triggers cleanup; cleanup failures are
-reported.
+server-specific properties outside that supported set are not copied. Vector
+indexes are created after the documents, because they are trained on them.
+Cluster collections sharded by other attributes than _key cannot be duplicated:
+ArangoDB refuses existing document keys there. Failure or cancellation after
+target creation triggers cleanup; cleanup failures are reported. If the
+connection is lost while the target is created, it may remain on the server.
 
 Document and metadata buffers are isolated by configured connection, even
 when database names and document IDs match. Reopening an editor preserves

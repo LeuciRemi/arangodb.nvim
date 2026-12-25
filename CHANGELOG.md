@@ -4,6 +4,18 @@ All notable changes to arangodb.nvim are documented here.
 
 ## [Unreleased]
 
+### Changed
+
+- Search documents with a literal `REGEX_TEST` when the text is ASCII, which made such searches at least four times faster on 300,000 documents. It also matches equivalent letters, for example `ss` and `ß`, but no longer matches Latin digits with digits of other scripts. Text with accents keeps the previous filter.
+
+### Fixed
+
+- Create vector indexes after copying the documents when duplicating a collection; the copied index stayed untrained and unusable.
+- Give the creation of a duplicate collection and its indexes up to one hour instead of `http_timeout`, and report that the target may exist when the connection is lost during its creation.
+- Explain why a cluster collection sharded by other attributes than `_key` cannot be duplicated.
+- Reach the last page of a filtered view with far fewer requests when it is reopened past its end.
+- Prevent the snacks.nvim `matcher` error when a picker closes while a search is running.
+
 ## [0.7.1] - 2026-12-25
 
 ### Changed

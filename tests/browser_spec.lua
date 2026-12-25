@@ -1352,7 +1352,7 @@ return {
           h.eq({ 99 * limit, 2 * limit }, requests)
           h.eq(last, find(open("alp", 99 * limit), "alp"))
           h.eq(
-            { 99, 98, 96, 92, 84, 68, 36, 0, 1, 2 },
+            { 99, 98, 96, 92, 84, 68, 36, 0, 18, 9, 4, 2 },
             vim.tbl_map(function(offset)
               return offset / limit
             end, requests)
@@ -1636,7 +1636,7 @@ return {
             "Open in AQL did not open the AQL editor"
           )
           h.matches("FOR doc IN @@collection", opened.query)
-          h.matches("FILTER CONTAINS", opened.query)
+          h.matches("FILTER REGEX_TEST", opened.query)
           h.matches('SORT doc%["created"%] DESC', opened.query)
           h.eq("items", opened.bind_vars["@collection"])
           h.eq("alp", opened.bind_vars.search)

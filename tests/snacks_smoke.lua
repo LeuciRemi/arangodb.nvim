@@ -364,7 +364,33 @@ assert(
 local configured_picker = require("snacks.picker.core.picker").get()[1]
 assert_normal_only(configured_picker, "arango_create_document")
 assert_normal_only(configured_picker, "arango_delete_document")
+
+-- Close while a search request is pending.
+local smoke_client = package.loaded["arangodb.client"]
+local browse_collection_async = smoke_client.browse_collection_async
+local pending_search, search_cancelled
+smoke_client.browse_collection_async = function(_, _, _, search)
+  pending_search = search
+  return {
+    cancel = function()
+      search_cancelled = true
+    end,
+  }
+end
+configured_picker.input:set(nil, "pending")
+configured_picker:find({ refresh = true })
+assert(
+  vim.wait(1000, function()
+    return pending_search == "pending"
+  end),
+  "Snacks document search did not start"
+)
+vim.v.errmsg = ""
 configured_picker:close()
+vim.wait(200)
+smoke_client.browse_collection_async = browse_collection_async
+assert(search_cancelled, "Closing the picker did not cancel its search")
+assert(vim.v.errmsg == "", "Closing the picker during a search failed: " .. vim.v.errmsg)
 
 package.loaded["arangodb.aql_history"] = {
   load = function()
