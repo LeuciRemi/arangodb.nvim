@@ -4,6 +4,8 @@ All notable changes to arangodb.nvim are documented here.
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-25
+
 ### Changed
 
 - Browse collections and related documents with bounded `LIMIT` pages instead of server cursors, so ArangoDB no longer materializes the whole collection to show one page, and an idle picker no longer loses its cursor. Sorts are completed with `doc._key` to keep pages from overlapping.
@@ -27,6 +29,7 @@ All notable changes to arangodb.nvim are documented here.
 - Restore the current search, page, and filter field with `:ArangoResume`.
 - Stop resolving the default connection, and its password command, before the database is chosen; look up configured databases before running discovery.
 - Never cut a truncated field value inside a character, and escape separators in Markdown table headers.
+- Keep the stored AQL history and named queries when a read, backup, or write fails or is incomplete, never overwrite an earlier corrupt-file backup, and report a stale lock that cannot be removed instead of retrying forever.
 
 ## [0.7.0] - 2026-11-11
 
@@ -148,6 +151,7 @@ All notable changes to arangodb.nvim are documented here.
 
 - Collection editor transitions close the active picker cleanly and no longer recreate an existing Snacks backdrop, preventing background flicker.
 
+[0.7.1]: https://github.com/LeuciRemi/arangodb.nvim/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/LeuciRemi/arangodb.nvim/compare/v0.6.2...v0.7.0
 [0.6.2]: https://github.com/LeuciRemi/arangodb.nvim/compare/v0.6.1...v0.6.2
 [0.6.1]: https://github.com/LeuciRemi/arangodb.nvim/compare/v0.6.0...v0.6.1
