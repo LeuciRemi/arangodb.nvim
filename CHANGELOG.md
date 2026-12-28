@@ -4,6 +4,10 @@ All notable changes to arangodb.nvim are documented here.
 
 ## [Unreleased]
 
+### Fixed
+
+- Expand `~` in `tls_ca_file` for HTTPS requests and `:checkhealth arangodb`.
+
 ## [0.7.2] - 2026-12-25
 
 ### Changed
