@@ -341,6 +341,11 @@ function M.setup(opts)
   opts = opts or {}
   validate(opts)
   options = vim.tbl_deep_extend("force", vim.deepcopy(M.defaults), vim.deepcopy(opts))
+  if options.tls_ca_file then
+    -- Expand here because requests can start in a fast event, where expand() is
+    -- forbidden. The second argument keeps 'wildignore' from dropping the path.
+    options.tls_ca_file = vim.fn.expand(options.tls_ca_file, true)
+  end
   local loaded_cache = package.loaded["arangodb.cache"]
   if loaded_cache then
     loaded_cache.clear()

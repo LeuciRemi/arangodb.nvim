@@ -294,7 +294,7 @@ tls_verify ~
     Verify HTTPS certificates. Disabling this is not recommended.
 
 tls_ca_file ~
-    Optional CA bundle passed to curl with --cacert.
+    Optional CA bundle passed to curl with --cacert. A leading ~ is expanded.
 
 diagnostics ~
     Optional sanitized JSON-lines request journal. enabled activates it; path
