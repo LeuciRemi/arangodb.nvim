@@ -1029,23 +1029,23 @@ end
 -- letter, then a combining mark). Each entry lists, for one mark, the letter
 -- followed by its composed form.
 local ACCENTS = {
-  ["\204\128"] = "aàeèiìoòuùnǹ", -- grave accent
-  ["\204\129"] = "aáeéiíoóuúyýcćlĺnńrŕsśzźgǵ", -- acute accent
-  ["\204\130"] = "aâeêiîoôuûcĉgĝhĥjĵsŝwŵyŷ", -- circumflex accent
-  ["\204\131"] = "aãnñoõiĩuũ", -- tilde
-  ["\204\132"] = "aāeēiīoōuūyȳ", -- macron
-  ["\204\134"] = "aăeĕgğiĭoŏuŭ", -- breve
-  ["\204\135"] = "cċeėgġzżaȧoȯ", -- dot above
-  ["\204\136"] = "aäeëiïoöuüyÿ", -- diaeresis
-  ["\204\138"] = "aåuů", -- ring above
-  ["\204\139"] = "oőuű", -- double acute accent
-  ["\204\140"] = "cčdďeělľnňrřsštťzžaǎiǐoǒuǔgǧkǩjǰhȟ", -- caron
-  ["\204\143"] = "aȁeȅiȉoȍrȑuȕ", -- double grave accent
-  ["\204\145"] = "aȃeȇiȋoȏrȓuȗ", -- inverted breve
-  ["\204\155"] = "oơuư", -- horn
-  ["\204\166"] = "sștț", -- comma below
-  ["\204\167"] = "cçgģkķlļnņrŗsştţeȩ", -- cedilla
-  ["\204\168"] = "aąeęiįuųoǫ", -- ogonek
+  ["\204\128"] = "aàeèiìoòuùnǹAÀEÈIÌOÒUÙNǸ", -- grave accent
+  ["\204\129"] = "aáeéiíoóuúyýcćlĺnńrŕsśzźgǵAÁEÉIÍOÓUÚYÝCĆLĹNŃRŔSŚZŹGǴ", -- acute accent
+  ["\204\130"] = "aâeêiîoôuûcĉgĝhĥjĵsŝwŵyŷAÂEÊIÎOÔUÛCĈGĜHĤJĴSŜWŴYŶ", -- circumflex accent
+  ["\204\131"] = "aãnñoõiĩuũAÃNÑOÕIĨUŨ", -- tilde
+  ["\204\132"] = "aāeēiīoōuūyȳAĀEĒIĪOŌUŪYȲ", -- macron
+  ["\204\134"] = "aăeĕgğiĭoŏuŭAĂEĔGĞIĬOŎUŬ", -- breve
+  ["\204\135"] = "cċeėgġzżaȧoȯCĊEĖGĠZŻAȦOȮ", -- dot above
+  ["\204\136"] = "aäeëiïoöuüyÿAÄEËIÏOÖUÜYŸ", -- diaeresis
+  ["\204\138"] = "aåuůAÅUŮ", -- ring above
+  ["\204\139"] = "oőuűOŐUŰ", -- double acute accent
+  ["\204\140"] = "cčdďeělľnňrřsštťzžaǎiǐoǒuǔgǧkǩjǰhȟCČDĎEĚLĽNŇRŘSŠTŤZŽAǍIǏOǑUǓGǦKǨHȞ", -- caron
+  ["\204\143"] = "aȁeȅiȉoȍrȑuȕAȀEȄIȈOȌRȐUȔ", -- double grave accent
+  ["\204\145"] = "aȃeȇiȋoȏrȓuȗAȂEȆIȊOȎRȒUȖ", -- inverted breve
+  ["\204\155"] = "oơuưOƠUƯ", -- horn
+  ["\204\166"] = "sștțSȘTȚ", -- comma below
+  ["\204\167"] = "cçgģkķlļnņrŗsştţeȩCÇGĢKĶLĻNŅRŖSŞTŢEȨ", -- cedilla
+  ["\204\168"] = "aąeęiįuųoǫAĄEĘIĮUŲOǪ", -- ogonek
 }
 local composed_letters, decomposed_letters = {}, {}
 for mark, letters in pairs(ACCENTS) do
@@ -1056,42 +1056,51 @@ for mark, letters in pairs(ACCENTS) do
 end
 
 --- Report whether a character without an accented form can be matched literally.
-local function is_literal(code)
-  if code < 0x80 then
-    return true
+local function is_literal(char)
+  local first, second, third = char:byte(1, -1)
+  if #char == 1 then
+    return first < 0x80
+  elseif #char == 2 then
+    local code = (first - 0xC0) * 64 + second - 0x80
+    -- Soft hyphens are ignored by CONTAINS, and U+0130 has special case rules.
+    return code >= 0xA0 and code < 0x180 and code ~= 0xAD and code ~= 0x130
+  elseif #char == 3 then
+    local code = (first - 0xE0) * 4096 + (second - 0x80) * 64 + third - 0x80
+    -- Dashes, quotes, bullets, ellipsis and the euro sign.
+    return (code >= 0x2013 and code <= 0x2026) or code == 0x20AC
   end
-  -- Soft hyphens are ignored by CONTAINS, and U+0130 has special case rules.
-  return (code >= 0xA0 and code < 0x180 and code ~= 0xAD and code ~= 0x130)
-    or (code >= 0x2013 and code <= 0x2026)
-    or code == 0x20AC
+  return false
 end
 
 --- Build a regular expression matching the text literally, with accents in both
 --- forms. Return nil when it could miss a document that CONTAINS finds.
+--- Snacks finders call this from a fast event, where Vimscript functions fail.
 local function search_pattern(search)
   if not search:find("[\128-\255]") then
     return (search:gsub("%p", "\\%0"))
   end
-  local codes = vim.fn.str2list(search)
   local parts = {}
   local index = 1
-  while index <= #codes do
-    local code = codes[index]
-    local char = vim.fn.tolower(vim.fn.nr2char(code))
-    local composed = codes[index + 1] and composed_letters[char .. vim.fn.nr2char(codes[index + 1])]
+  while index <= #search do
+    local char = search:match("^[%z\1-\127\194-\244][\128-\191]*", index)
+    if not char then
+      return nil
+    end
+    index = index + #char
+    -- Every mark of the table takes two bytes.
+    local composed = composed_letters[char .. search:sub(index, index + 1)]
     if composed then
       char = composed
-      index = index + 1
+      index = index + 2
     end
     local decomposed = decomposed_letters[char]
     if decomposed then
       parts[#parts + 1] = "(?:" .. char .. "|" .. decomposed .. ")"
-    elseif is_literal(code) then
+    elseif is_literal(char) then
       parts[#parts + 1] = char:gsub("%p", "\\%0")
     else
       return nil
     end
-    index = index + 1
   end
   return table.concat(parts)
 end

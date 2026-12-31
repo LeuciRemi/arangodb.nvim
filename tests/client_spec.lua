@@ -272,7 +272,7 @@ return {
     end)
     h.eq(nil, queries[1].count)
     h.matches("SORT doc%._key ASC\nLIMIT @offset, @limit", queries[1].query)
-    h.eq("(?:é|e\204\129)", queries[4].bindVars.search)
+    h.eq("(?:É|E\204\129)", queries[4].bindVars.search)
     h.matches("REGEX_TEST", queries[4].query)
   end),
 
@@ -1169,8 +1169,21 @@ return {
       for _, search in ipairs({ "É_ß’", "E\204\129_ß’" }) do
         local accented = client.browse_query("items", "name", search, nil, 10)
         h.matches("FILTER REGEX_TEST", accented.query)
-        h.eq("(?:é|e\204\129)\\_ß’", accented.bind_vars.search)
+        h.eq("(?:É|E\204\129)\\_ß’", accented.bind_vars.search)
       end
+
+      -- Snacks finders build the query from a fast event.
+      local finished, built, failure
+      local timer = assert(vim.uv.new_timer())
+      timer:start(0, 0, function()
+        built, failure = pcall(client.browse_query, "items", "name", "é", nil, 10)
+        finished = true
+        timer:close()
+      end)
+      assert(vim.wait(1000, function()
+        return finished
+      end))
+      assert(built, tostring(failure))
 
       -- Soft hyphens, other scripts and unknown accents need the collation search.
       for _, search in ipairs({ "é\194\173", "é日", "éİ", "ế", "x\204\129", "\204\129" }) do
