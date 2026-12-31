@@ -4,6 +4,8 @@ All notable changes to arangodb.nvim are documented here.
 
 ## [Unreleased]
 
+## [0.7.3] - 2026-12-31
+
 ### Fixed
 
 - Expand `~` in `tls_ca_file` for HTTPS requests and `:checkhealth arangodb`.
@@ -169,6 +171,7 @@ All notable changes to arangodb.nvim are documented here.
 
 - Collection editor transitions close the active picker cleanly and no longer recreate an existing Snacks backdrop, preventing background flicker.
 
+[0.7.3]: https://github.com/LeuciRemi/arangodb.nvim/compare/v0.7.2...v0.7.3
 [0.7.2]: https://github.com/LeuciRemi/arangodb.nvim/compare/v0.7.1...v0.7.2
 [0.7.1]: https://github.com/LeuciRemi/arangodb.nvim/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/LeuciRemi/arangodb.nvim/compare/v0.6.2...v0.7.0
