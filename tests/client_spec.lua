@@ -272,8 +272,8 @@ return {
     end)
     h.eq(nil, queries[1].count)
     h.matches("SORT doc%._key ASC\nLIMIT @offset, @limit", queries[1].query)
-    h.eq("É", queries[4].bindVars.search)
-    h.matches("LOWER%(@search%)", queries[4].query)
+    h.eq("(?:é|e\204\129)", queries[4].bindVars.search)
+    h.matches("REGEX_TEST", queries[4].query)
   end),
 
   h.test("browse sorts break ties so that pages never overlap", function()
@@ -1165,9 +1165,23 @@ return {
       local escaped = client.browse_query("items", "_key", "5%_\\x(.", nil, 10)
       h.eq("5\\%\\_\\\\x\\(\\.", escaped.bind_vars.search)
 
-      local accented = client.browse_query("items", "100%", "É_", nil, 10)
+      -- Typed composed or decomposed, an accent matches both forms.
+      for _, search in ipairs({ "É_ß’", "E\204\129_ß’" }) do
+        local accented = client.browse_query("items", "name", search, nil, 10)
+        h.matches("FILTER REGEX_TEST", accented.query)
+        h.eq("(?:é|e\204\129)\\_ß’", accented.bind_vars.search)
+      end
+
+      -- Soft hyphens, other scripts and unknown accents need the collation search.
+      for _, search in ipairs({ "é\194\173", "é日", "éİ", "ế", "x\204\129", "\204\129" }) do
+        local fallback = client.browse_query("items", "name", search, nil, 10)
+        h.matches("FILTER CONTAINS", fallback.query)
+        h.eq(search, fallback.bind_vars.search)
+      end
+
+      local accented = client.browse_query("items", "100%", "É日", nil, 10)
       h.matches('FILTER CONTAINS%(LOWER%(TO_STRING%(doc%["100%%"%]%)%), LOWER%(@search%)%)', accented.query)
-      h.eq("É_", accented.bind_vars.search)
+      h.eq("É日", accented.bind_vars.search)
 
       local plain = client.browse_query("items", "_key", "", nil, 10)
       h.eq(nil, plain.bind_vars.search)

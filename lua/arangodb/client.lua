@@ -1025,17 +1025,85 @@ local function sort_expression(sort)
   return expression .. ", doc._key ASC"
 end
 
---- Build a case-insensitive substring filter over AQL expressions.
---- A literal regular expression avoids preparing a collation search for every row,
---- but it does not match composed with decomposed accents, so other searches keep
---- CONTAINS. LIKE is unsuitable: it misses very long values and some line breaks.
-local function search_clause(expressions, search, bind_vars)
-  local template = "CONTAINS(LOWER(TO_STRING(%s)), LOWER(@search))"
-  bind_vars.search = search
-  if not search:find("[\128-\255]") then
-    template = "REGEX_TEST(TO_STRING(%s), @search, true)"
-    bind_vars.search = search:gsub("%p", "\\%0")
+-- Accented letters have a composed form (one character) and a decomposed form (a
+-- letter, then a combining mark). Each entry lists, for one mark, the letter
+-- followed by its composed form.
+local ACCENTS = {
+  ["\204\128"] = "aàeèiìoòuùnǹ", -- grave accent
+  ["\204\129"] = "aáeéiíoóuúyýcćlĺnńrŕsśzźgǵ", -- acute accent
+  ["\204\130"] = "aâeêiîoôuûcĉgĝhĥjĵsŝwŵyŷ", -- circumflex accent
+  ["\204\131"] = "aãnñoõiĩuũ", -- tilde
+  ["\204\132"] = "aāeēiīoōuūyȳ", -- macron
+  ["\204\134"] = "aăeĕgğiĭoŏuŭ", -- breve
+  ["\204\135"] = "cċeėgġzżaȧoȯ", -- dot above
+  ["\204\136"] = "aäeëiïoöuüyÿ", -- diaeresis
+  ["\204\138"] = "aåuů", -- ring above
+  ["\204\139"] = "oőuű", -- double acute accent
+  ["\204\140"] = "cčdďeělľnňrřsštťzžaǎiǐoǒuǔgǧkǩjǰhȟ", -- caron
+  ["\204\143"] = "aȁeȅiȉoȍrȑuȕ", -- double grave accent
+  ["\204\145"] = "aȃeȇiȋoȏrȓuȗ", -- inverted breve
+  ["\204\155"] = "oơuư", -- horn
+  ["\204\166"] = "sștț", -- comma below
+  ["\204\167"] = "cçgģkķlļnņrŗsştţeȩ", -- cedilla
+  ["\204\168"] = "aąeęiįuųoǫ", -- ogonek
+}
+local composed_letters, decomposed_letters = {}, {}
+for mark, letters in pairs(ACCENTS) do
+  for letter, composed in letters:gmatch("(%a)([\194-\244][\128-\191]+)") do
+    composed_letters[letter .. mark] = composed
+    decomposed_letters[composed] = letter .. mark
   end
+end
+
+--- Report whether a character without an accented form can be matched literally.
+local function is_literal(code)
+  if code < 0x80 then
+    return true
+  end
+  -- Soft hyphens are ignored by CONTAINS, and U+0130 has special case rules.
+  return (code >= 0xA0 and code < 0x180 and code ~= 0xAD and code ~= 0x130)
+    or (code >= 0x2013 and code <= 0x2026)
+    or code == 0x20AC
+end
+
+--- Build a regular expression matching the text literally, with accents in both
+--- forms. Return nil when it could miss a document that CONTAINS finds.
+local function search_pattern(search)
+  if not search:find("[\128-\255]") then
+    return (search:gsub("%p", "\\%0"))
+  end
+  local codes = vim.fn.str2list(search)
+  local parts = {}
+  local index = 1
+  while index <= #codes do
+    local code = codes[index]
+    local char = vim.fn.tolower(vim.fn.nr2char(code))
+    local composed = codes[index + 1] and composed_letters[char .. vim.fn.nr2char(codes[index + 1])]
+    if composed then
+      char = composed
+      index = index + 1
+    end
+    local decomposed = decomposed_letters[char]
+    if decomposed then
+      parts[#parts + 1] = "(?:" .. char .. "|" .. decomposed .. ")"
+    elseif is_literal(code) then
+      parts[#parts + 1] = char:gsub("%p", "\\%0")
+    else
+      return nil
+    end
+    index = index + 1
+  end
+  return table.concat(parts)
+end
+
+--- Build a case-insensitive substring filter over AQL expressions.
+--- A regular expression avoids preparing a collation search for every row. LIKE is
+--- unsuitable: it misses very long values and some line breaks.
+local function search_clause(expressions, search, bind_vars)
+  local pattern = search_pattern(search)
+  local template = pattern and "REGEX_TEST(TO_STRING(%s), @search, true)"
+    or "CONTAINS(LOWER(TO_STRING(%s)), LOWER(@search))"
+  bind_vars.search = pattern or search
   local clauses = vim.tbl_map(function(expression)
     return (template:gsub("%%s", function()
       return expression

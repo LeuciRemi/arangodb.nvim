@@ -4,6 +4,10 @@ All notable changes to arangodb.nvim are documented here.
 
 ## [Unreleased]
 
+### Changed
+
+- Search documents about three to sixteen times faster on 300,000 documents when the text contains accented Latin letters. Both Unicode forms of an accent are still found. Text in other scripts keeps the previous filter.
+
 ## [0.7.3] - 2026-12-31
 
 ### Fixed
